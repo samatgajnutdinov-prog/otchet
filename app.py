@@ -1,349 +1,82 @@
-# -*- coding: utf-8 -*-
-import os
-import json
-import traceback
-from datetime import datetime
-from flask import Flask, request, redirect, url_for, render_template_string
-import gspread
-from google.oauth2.service_account import Credentials
-import urllib3
+import json, os, tempfile, threading
+from flask import Flask, jsonify, request, Response
 
+BASE = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.environ.get("DATA_DIR", BASE)
+DATA_FILE = os.path.join(DATA_DIR, "data.json")
+EMPTY = {"pairs": [], "signups": []}
+lock = threading.Lock()
 app = Flask(__name__)
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-SHEET_ID = "1NAO_sRLevFTpRgJ8z1st-rmrAsMYhiI69-NlRZ9ui8A"
-SHEET_NAME = "Очередь"
-CRED_PATH = r"C:\Users\samat\OneDrive\Desktop\templates\credentials.json"
 
-def get_sheet():
-    # Проверяем, есть ли локальный файл (для запуска на ноутбуке)
-    if os.path.exists(CRED_PATH):
-        creds = Credentials.from_service_account_file(CRED_PATH, scopes=["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"])
-    else:
-        # Если файла нет (на хостинге Render), берем ключ из переменной окружения
-        creds_json = os.environ.get("GOOGLE_CREDENTIALS")
-        if not creds_json:
-            raise Exception("Нет локального файла и нет переменной GOOGLE_CREDENTIALS")
-        creds_dict = json.loads(creds_json)
-        creds = Credentials.from_service_account_info(creds_dict, scopes=["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"])
-    
-    client = gspread.authorize(creds)
-    client.http_client.session.timeout = 60
-    return client.open_by_key(SHEET_ID).worksheet(SHEET_NAME)
+def load():
+    try:
+        with open(DATA_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return dict(EMPTY)
 
-def get_blocks():
-    sheet = get_sheet()
-    all_values = sheet.get_all_values()
-    
-    blocks_dict = {}
-    
-    for idx, row in enumerate(all_values[1:], start=2):
-        if len(row) < 3: continue
-        
-        date = str(row[0]).strip()
-        para = str(row[1]).strip()
-        subject = str(row[2]).strip()
-        
-        names = []
-        for i in range(3, len(row)):
-            val = str(row[i]).strip()
-            if val: names.append(val)
-            
-        if not date or not para: continue
 
-        key = (date, para)
-        
-        if key not in blocks_dict:
-            blocks_dict[key] = {
-                "date": date,
-                "para": para,
-                "subjects": {}
-            }
-        
-        norm_subject = subject.lower().replace("питон", "python").strip()
-        
-        if norm_subject not in blocks_dict[key]["subjects"]:
-            blocks_dict[key]["subjects"][norm_subject] = {
-                "display_name": subject,
-                "groups": []
-            }
-            
-        blocks_dict[key]["subjects"][norm_subject]["groups"].append({
-            "row_index": idx,
-            "names": names
-        })
+def store(data):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=DATA_DIR, suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, DATA_FILE)
 
-    blocks_list = []
-    for key, block in blocks_dict.items():
-        subj_list = []
-        for norm_subj, subj_data in block["subjects"].items():
-            subj_list.append(subj_data)
-        block["subjects"] = subj_list
-        blocks_list.append(block)
 
-    def parse_date(d):
-        try:
-            return datetime.strptime(d, "%d.%m")
-        except:
-            return datetime.max
-            
-    blocks_list.sort(key=lambda x: (parse_date(x["date"]), x["para"]))
+@app.get("/api/state")
+def get_state():
+    with lock:
+        return jsonify(load())
 
-    return blocks_list
 
-def rebuild_table_rows():
-    """Функция для уплотнения данных (чтобы не было пустых строк посередине)"""
-    sheet = get_sheet()
-    all_values = sheet.get_all_values()
-    
-    groups = {}
-    for idx, row in enumerate(all_values[1:], start=2):
-        if len(row) < 3: continue
-        date, para, subject = str(row[0]).strip(), str(row[1]).strip(), str(row[2]).strip()
-        if not date or not para: continue
-        
-        key = (date, para, subject)
-        if key not in groups:
-            groups[key] = []
-        
-        names = [str(x).strip() for x in row[3:] if str(x).strip()]
-        if names:
-            groups[key].append(names)
-        else:
-            groups[key].append([])
+@app.put("/api/state")
+def put_state():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or "pairs" not in data or "signups" not in data:
+        return jsonify(error="bad state"), 400
+    with lock:
+        store({"pairs": data["pairs"], "signups": data["signups"]})
+    return jsonify(ok=True)
 
-    new_data = []
-    for (date, para, subject), group_list in groups.items():
-        non_empty = [g for g in group_list if g]
-        empty_count = len(group_list) - len(non_empty)
-        
-        for names in non_empty:
-            new_data.append([date, para, subject] + names)
-        for _ in range(empty_count):
-            new_data.append([date, para, subject, "", "", ""])
 
-    if new_data:
-        sheet.batch_clear(["A2:Z1000"])
-        sheet.update(values=new_data, range_name="A2")
+HEAD = """<script>
+(function(){
+  const KEY='queue_v2';
+  const init=%s;
+  const rawSet=Storage.prototype.setItem;
+  rawSet.call(localStorage,KEY,JSON.stringify(init));
+  Storage.prototype.setItem=function(k,v){
+    rawSet.call(this,k,v);
+    if(k===KEY){fetch('/api/state',{method:'PUT',headers:{'Content-Type':'application/json'},body:v,keepalive:true}).catch(()=>{});}
+  };
+})();
+</script>"""
 
-TEMPLATE = """
-<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<title>Очередь на сдачу</title>
-<style>
-    body { font-family: Arial, sans-serif; margin: 20px; background-color: #f9f9f9; }
-    .container { max-width: 800px; margin: 0 auto; }
-    .block { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 20px; margin-bottom: 30px; box-shadow: 0 2px 4px rgba(0,0,0,0.05);}
-    h2 { margin-top: 0; color: #333; border-bottom: 2px solid #007bff; padding-bottom: 10px; }
-    h3 { color: #444; margin-top: 25px; margin-bottom: 10px; font-size: 18px;}
-    table { border-collapse: collapse; width: 100%; text-align: left; margin-bottom: 15px; }
-    th, td { border: 1px solid #ddd; padding: 10px; vertical-align: middle;}
-    th { background: #f4f4f4; font-weight: bold; }
-    .btn { padding: 6px 12px; cursor: pointer; background: #28a745; color: white; border: none; border-radius: 4px; font-size: 14px;}
-    .btn:hover { background: #218838; }
-    .btn-small { padding: 4px 8px; font-size: 12px; background: #17a2b8; }
-    .btn-small:hover { background: #138496; }
-    .btn-danger { background: #dc3545; color: white; padding: 2px 6px; font-size: 11px; margin-left: 5px;}
-    .btn-danger:hover { background: #c82333; }
-    .btn-delete-row { background: #ff9800; color: white; padding: 4px 8px; font-size: 12px; border: none; border-radius: 4px; cursor: pointer; margin-bottom: 5px;}
-    .btn-delete-row:hover { background: #e68a00; }
-    .form-group { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-    input[type="text"] { padding: 6px; font-size: 14px; border: 1px solid #ccc; border-radius: 4px; }
-    .error { color: red; background: #ffe6e6; padding: 15px; border-radius: 5px; }
-    .admin-panel { background: #fff; border: 2px dashed #007bff; border-radius: 8px; padding: 20px; margin-top: 40px; }
-    .hint { font-size: 12px; color: #666; margin-top: 5px; }
-    .name-item { display: inline-block; margin-right: 10px; }
-</style>
-</head>
-<body>
-<div class="container">
-    <h1>Очередь на сдачу заданий</h1>
+TAIL = """<script>
+setInterval(async()=>{
+  const a=document.activeElement;
+  if(a&&(a.tagName==='INPUT'||a.tagName==='SELECT'))return;
+  try{
+    const r=await fetch('/api/state',{cache:'no-store'});const s=await r.json();
+    if(JSON.stringify(s)!==JSON.stringify(db)){db=s;render();}
+  }catch(e){}
+},5000);
+</script>
+</body>"""
 
-    {% for block in blocks %}
-        <div class="block">
-            <h2>Дата: {{ block.date }} | Пара: {{ block.para }}</h2>
-            
-            {% set ns = namespace(group_counter=1) %}
-            
-            {% for subj in block.subjects %}
-                <h3>Сдают: {{ subj.display_name }}</h3>
-                <table>
-                    <tr>
-                        <th width="40">№ группы</th>
-                        <th>Состав группы</th>
-                        <th width="200">Действие</th>
-                    </tr>
-                    {% for group in subj.groups %}
-                    <tr>
-                        <td>{{ ns.group_counter }}</td>
-                        <td>
-                            {% if group.names %}
-                                {% for name in group.names %}
-                                    <span class="name-item">
-                                        {{ name }}
-                                        <form method="POST" action="/delete_name" style="display:inline; margin:0;">
-                                            <input type="hidden" name="row" value="{{ group.row_index }}">
-                                            <input type="hidden" name="name" value="{{ name }}">
-                                            <button type="submit" class="btn btn-danger" onclick="return confirm('Удалить {{ name }}?')" title="Удалить участника">✕</button>
-                                        </form>
-                                    </span>
-                                {% endfor %}
-                            {% else %}
-                                <span style="color: #aaa; font-style: italic;">Свободно</span>
-                            {% endif %}
-                        </td>
-                        <td>
-                            {% if group.names %}
-                                <form method="POST" action="/delete_group" style="display:inline; margin-bottom: 5px;" onsubmit="return confirm('Удалить всю группу?')">
-                                    <input type="hidden" name="row" value="{{ group.row_index }}">
-                                    <button type="submit" class="btn btn-delete-row">Удалить группу</button>
-                                </form>
-                            {% endif %}
-                            
-                            <form method="POST" action="/join_group" style="margin:0;">
-                                <input type="hidden" name="row" value="{{ group.row_index }}">
-                                <div class="form-group">
-                                    <input type="text" name="name" placeholder="Ваше имя" required style="width: 80px; padding: 2px 5px; font-size: 12px;">
-                                    <button type="submit" class="btn btn-small">Вступить</button>
-                                </div>
-                            </form>
-                        </td>
-                    </tr>
-                    {% set ns.group_counter = ns.group_counter + 1 %}
-                    {% endfor %}
-                </table>
 
-                <div style="margin-top: 10px; background: #f8f9fa; padding: 10px; border-radius: 5px;">
-                    <strong>Создать новую группу по этому предмету:</strong>
-                    <form method="POST" action="/add_group" style="margin-top: 5px;">
-                        <input type="hidden" name="date" value="{{ block.date }}">
-                        <input type="hidden" name="para" value="{{ block.para }}">
-                        <input type="hidden" name="subject" value="{{ subj.display_name }}">
-                        <div class="form-group">
-                            <input type="text" name="names" placeholder="Иван, Петр, Анна" required style="width: 250px;">
-                            <button type="submit" class="btn">Записаться</button>
-                        </div>
-                        <div class="hint">Введите имена всех участников вашей группы через запятую.</div>
-                    </form>
-                </div>
-            {% endfor %}
-        </div>
-    {% endfor %}
-
-    <div class="admin-panel">
-        <h2>Добавить новую пару</h2>
-        <form method="POST" action="/create_block">
-            <div class="form-group" style="flex-wrap: wrap;">
-                <input type="text" name="date" placeholder="Дата (14.12)" required>
-                <input type="text" name="para" placeholder="Пара (ИТ)" required>
-                <input type="text" name="subject" placeholder="Что сдают (Python)" required>
-                <button type="submit" class="btn">Создать</button>
-            </div>
-        </form>
-    </div>
-</div>
-</body></html>
-"""
-
-@app.route("/")
+@app.get("/")
 def index():
-    try:
-        blocks = get_blocks()
-        return render_template_string(TEMPLATE, blocks=blocks)
-    except Exception as e:
-        return f"<div class='error'><b>Ошибка:</b> {e}<br><pre>{traceback.format_exc()}</pre></div>"
+    with open(os.path.join(BASE, "index.html"), encoding="utf-8") as f:
+        html = f.read()
+    with lock:
+        state = json.dumps(load(), ensure_ascii=False).replace("</", "<\\/")
+    html = html.replace("<script>", HEAD % state + "\n<script>", 1)
+    html = html.replace("</body>", TAIL, 1)
+    return Response(html, mimetype="text/html")
 
-@app.route("/create_block", methods=["POST"])
-def create_block():
-    date = request.form["date"].strip()
-    para = request.form["para"].strip()
-    subject = request.form["subject"].strip()
-
-    sheet = get_sheet()
-    sheet.append_row([date, para, subject, "", "", ""])
-        
-    return redirect(url_for("index"))
-
-@app.route("/add_group", methods=["POST"])
-def add_group():
-    try:
-        date = request.form["date"].strip()
-        para = request.form["para"].strip()
-        subject = request.form["subject"].strip()
-        names_input = request.form["names"].strip()
-        
-        names = [n.strip() for n in names_input.split(",") if n.strip()]
-        if not names: return redirect(url_for("index"))
-        
-        sheet = get_sheet()
-        row_data = [date, para, subject] + names[:10]
-        sheet.append_row(row_data)
-        
-        rebuild_table_rows()
-            
-        return redirect(url_for("index"))
-    except Exception as e:
-        return f"<div class='error'><b>Ошибка записи:</b> {e}<br><pre>{traceback.format_exc()}</pre></div>"
-
-@app.route("/join_group", methods=["POST"])
-def join_group():
-    try:
-        row_idx = int(request.form["row"])
-        name = request.form["name"].strip()
-        
-        if not name: return redirect(url_for("index"))
-        
-        sheet = get_sheet()
-        row_values = sheet.row_values(row_idx)
-        
-        col_to_update = None
-        for i in range(3, 15):
-            if i >= len(row_values) or not str(row_values[i]).strip():
-                col_to_update = i + 1
-                break
-                
-        if col_to_update:
-            sheet.update_cell(row_idx, col_to_update, name)
-            
-        rebuild_table_rows()
-            
-        return redirect(url_for("index"))
-    except Exception as e:
-        return f"<div class='error'><b>Ошибка записи:</b> {e}<br><pre>{traceback.format_exc()}</pre></div>"
-
-@app.route("/delete_name", methods=["POST"])
-def delete_name():
-    try:
-        row_idx = int(request.form["row"])
-        name_to_delete = request.form["name"].strip()
-        
-        sheet = get_sheet()
-        row_values = sheet.row_values(row_idx)
-        
-        for i in range(3, len(row_values)):
-            if str(row_values[i]).strip() == name_to_delete:
-                sheet.update_cell(row_idx, i + 1, "")
-                break
-                
-        rebuild_table_rows()
-                
-        return redirect(url_for("index"))
-    except Exception as e:
-        return f"<div class='error'><b>Ошибка удаления:</b> {e}<br><pre>{traceback.format_exc()}</pre></div>"
-
-@app.route("/delete_group", methods=["POST"])
-def delete_group():
-    try:
-        row_idx = int(request.form["row"])
-        
-        sheet = get_sheet()
-        sheet.delete_rows(row_idx)
-        
-        rebuild_table_rows()
-                
-        return redirect(url_for("index"))
-    except Exception as e:
-        return f"<div class='error'><b>Ошибка удаления:</b> {e}<br><pre>{traceback.format_exc()}</pre></div>"
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port, debug=True)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=True)
