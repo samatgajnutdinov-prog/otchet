@@ -16,9 +16,18 @@ SHEET_NAME = "Очередь"
 CRED_PATH = r"C:\Users\samat\OneDrive\Desktop\templates\credentials.json"
 
 def get_sheet():
-    creds = Credentials.from_service_account_file(CRED_PATH, scopes=["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"])
+    # Проверяем, есть ли локальный файл (для запуска на ноутбуке)
+    if os.path.exists(CRED_PATH):
+        creds = Credentials.from_service_account_file(CRED_PATH, scopes=["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"])
+    else:
+        # Если файла нет (на хостинге Render), берем ключ из переменной окружения
+        creds_json = os.environ.get("GOOGLE_CREDENTIALS")
+        if not creds_json:
+            raise Exception("Нет локального файла и нет переменной GOOGLE_CREDENTIALS")
+        creds_dict = json.loads(creds_json)
+        creds = Credentials.from_service_account_info(creds_dict, scopes=["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"])
+    
     client = gspread.authorize(creds)
-    # Увеличиваем таймаут
     client.http_client.session.timeout = 60
     return client.open_by_key(SHEET_ID).worksheet(SHEET_NAME)
 
@@ -59,7 +68,6 @@ def get_blocks():
                 "groups": []
             }
             
-        # Добавляем группу, даже если она пустая (чтобы сохранить строку для вступления)
         blocks_dict[key]["subjects"][norm_subject]["groups"].append({
             "row_index": idx,
             "names": names
@@ -88,7 +96,6 @@ def rebuild_table_rows():
     sheet = get_sheet()
     all_values = sheet.get_all_values()
     
-    # Группируем строки по (Дата, Пара, Предмет)
     groups = {}
     for idx, row in enumerate(all_values[1:], start=2):
         if len(row) < 3: continue
@@ -99,29 +106,22 @@ def rebuild_table_rows():
         if key not in groups:
             groups[key] = []
         
-        # Собираем непустые имена
         names = [str(x).strip() for x in row[3:] if str(x).strip()]
         if names:
             groups[key].append(names)
         else:
-            # Если строка пустая, оставляем пустой список (место)
             groups[key].append([])
 
-    # Теперь перезаписываем таблицу (начиная со 2-й строки)
     new_data = []
     for (date, para, subject), group_list in groups.items():
-        # Убираем пустые списки (они "сдвинутся" в конец)
         non_empty = [g for g in group_list if g]
         empty_count = len(group_list) - len(non_empty)
         
-        # Сначала пишем непустые группы
         for names in non_empty:
             new_data.append([date, para, subject] + names)
-        # Потом пустые (чтобы оставалось место для новых)
         for _ in range(empty_count):
             new_data.append([date, para, subject, "", "", ""])
 
-    # Очищаем старые данные (со 2-й строки) и записываем новые
     if new_data:
         sheet.batch_clear(["A2:Z1000"])
         sheet.update(values=new_data, range_name="A2")
@@ -278,7 +278,6 @@ def add_group():
         row_data = [date, para, subject] + names[:10]
         sheet.append_row(row_data)
         
-        # Уплотняем таблицу, чтобы удалить пустоты
         rebuild_table_rows()
             
         return redirect(url_for("index"))
@@ -305,7 +304,6 @@ def join_group():
         if col_to_update:
             sheet.update_cell(row_idx, col_to_update, name)
             
-        # Уплотняем таблицу
         rebuild_table_rows()
             
         return redirect(url_for("index"))
@@ -326,7 +324,6 @@ def delete_name():
                 sheet.update_cell(row_idx, i + 1, "")
                 break
                 
-        # Уплотняем таблицу после удаления
         rebuild_table_rows()
                 
         return redirect(url_for("index"))
@@ -339,10 +336,8 @@ def delete_group():
         row_idx = int(request.form["row"])
         
         sheet = get_sheet()
-        # Полностью очищаем строку
         sheet.delete_rows(row_idx)
         
-        # Уплотняем таблицу
         rebuild_table_rows()
                 
         return redirect(url_for("index"))
@@ -350,6 +345,5 @@ def delete_group():
         return f"<div class='error'><b>Ошибка удаления:</b> {e}<br><pre>{traceback.format_exc()}</pre></div>"
 
 if __name__ == "__main__":
-    import os
     port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=port, debug=True)
