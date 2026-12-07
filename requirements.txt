@@ -6,3 +6,5 @@ flask
 gspread
 google-auth
 gunicorn
+flask>=3.0
+gunicorn>=22.0
