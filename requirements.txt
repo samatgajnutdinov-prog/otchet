@@ -1,0 +1,8 @@
+flask
+pandas
+gspread
+google-auth
+flask
+gspread
+google-auth
+gunicorn
