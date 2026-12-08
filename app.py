@@ -1,4 +1,4 @@
-import json, os, tempfile, threading
+import base64, json, os, tempfile, threading, time, urllib.request, urllib.error
 from flask import Flask, jsonify, request, Response
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -8,12 +8,83 @@ EMPTY = {"pairs": [], "signups": []}
 lock = threading.Lock()
 app = Flask(__name__)
 
+# ---------- резервное хранилище на GitHub ----------
+GH_TOKEN = os.environ.get("GITHUB_TOKEN", "")
+GH_REPO = os.environ.get("GITHUB_REPO", "")          # например: ivan/queue-backup
+GH_PATH = os.environ.get("GITHUB_PATH", "data.json")
+GH_BRANCH = os.environ.get("GITHUB_BRANCH", "main")
+GH_ON = bool(GH_TOKEN and GH_REPO)
+GH_URL = f"https://api.github.com/repos/{GH_REPO}/contents/{GH_PATH}"
+status = {"enabled": GH_ON, "last_ok": None, "last_error": None}
+dirty = threading.Event()
+
+
+def gh(method, url, body=None):
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode() if body is not None else None,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {GH_TOKEN}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "queue-backup",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode())
+
+
+def gh_pull():
+    try:
+        info = gh("GET", f"{GH_URL}?ref={GH_BRANCH}")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+    return json.loads(base64.b64decode(info["content"]).decode("utf-8"))
+
+
+def gh_push(data):
+    sha = None
+    try:
+        sha = gh("GET", f"{GH_URL}?ref={GH_BRANCH}")["sha"]
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+    body = {
+        "message": "backup " + time.strftime("%Y-%m-%d %H:%M:%S"),
+        "content": base64.b64encode(json.dumps(data, ensure_ascii=False, indent=1).encode()).decode(),
+        "branch": GH_BRANCH,
+    }
+    if sha:
+        body["sha"] = sha
+    gh("PUT", GH_URL, body)
+
+
+def pusher():
+    while True:
+        dirty.wait()
+        time.sleep(10)          # собираем серию правок в один коммит
+        dirty.clear()
+        try:
+            with lock:
+                data = load()
+            gh_push(data)
+            status.update(last_ok=time.strftime("%Y-%m-%d %H:%M:%S"), last_error=None)
+        except Exception as e:
+            status["last_error"] = str(e)
+            time.sleep(60)
+            dirty.set()
+
+
+# ---------- локальное хранилище ----------
 def load():
     try:
         with open(DATA_FILE, encoding="utf-8") as f:
             return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
         return dict(EMPTY)
+
 
 def store(data):
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -22,10 +93,28 @@ def store(data):
         json.dump(data, f, ensure_ascii=False)
     os.replace(tmp, DATA_FILE)
 
+
+def startup():
+    if GH_ON:
+        if not os.path.exists(DATA_FILE):
+            try:
+                data = gh_pull()
+                if data:
+                    store(data)
+                    print("Данные восстановлены из GitHub")
+            except Exception as e:
+                status["last_error"] = "restore: " + str(e)
+        threading.Thread(target=pusher, daemon=True).start()
+
+
+startup()
+
+
 @app.get("/api/state")
 def get_state():
     with lock:
         return jsonify(load())
+
 
 @app.put("/api/state")
 def put_state():
@@ -34,34 +123,16 @@ def put_state():
         return jsonify(error="bad state"), 400
     with lock:
         store({"pairs": data["pairs"], "signups": data["signups"]})
+    if GH_ON:
+        dirty.set()
     return jsonify(ok=True)
 
-HEAD = """<script>
-(function(){
-  const KEY='queue_v2';
-  const init=%s;
-  const rawSet=Storage.prototype.setItem;
-  rawSet.call(localStorage,KEY,JSON.stringify(init));
-  Storage.prototype.setItem=function(k,v){
-    rawSet.call(this,k,v);
-    if(k===KEY){fetch('/api/state',{method:'PUT',headers:{'Content-Type':'application/json'},body:v,keepalive:true}).catch(()=>{});}
-  };
-})();
-</script>"""
 
-TAIL = """<script>
-setInterval(async()=>{
-  const a=document.activeElement;
-  if(a&&(a.tagName==='INPUT'||a.tagName==='SELECT'))return;
-  try{
-    const r=await fetch('/api/state',{cache:'no-store'});const s=await r.json();
-    if(JSON.stringify(s)!==JSON.stringify(db)){db=s;render();}
-  }catch(e){}
-},5000);
-</script>
-</body>"""
+@app.get("/api/backup-status")
+def backup_status():
+    return jsonify(status)
 
-# Вставляем HTML прямо в Python-строку
+# Вставляем весь HTML прямо в код
 HTML_CONTENT = r"""<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -309,6 +380,82 @@ setInterval(()=>{if(maintain())render()},60000);
 </body>
 </html>"""
 
+HEAD = r"""<script>
+(function(){
+  const KEY='queue_v2', BK='queue_backup';
+  const init=%s;
+  const rawSet=Storage.prototype.setItem;
+  rawSet.call(localStorage,KEY,JSON.stringify(init));
+  if(init.pairs&&init.pairs.length)rawSet.call(localStorage,BK,JSON.stringify(init));
+  Storage.prototype.setItem=function(k,v){
+    rawSet.call(this,k,v);
+    if(k===KEY){
+      try{const o=JSON.parse(v);if(o.pairs&&o.pairs.length)rawSet.call(this,BK,v);}catch(e){}
+      fetch('/api/state',{method:'PUT',headers:{'Content-Type':'application/json'},body:v,keepalive:true}).catch(()=>{});
+    }
+  };
+})();
+</script>"""
+
+TAIL = r"""<script>
+setInterval(async()=>{
+  const a=document.activeElement;
+  if(a&&(a.tagName==='INPUT'||a.tagName==='SELECT'))return;
+  try{
+    const r=await fetch('/api/state',{cache:'no-store'});const s=await r.json();
+    if(JSON.stringify(s)!==JSON.stringify(db)){db=s;render();}
+  }catch(e){}
+},5000);
+
+function dlBackup(){
+  const b=new Blob([JSON.stringify(db,null,2)],{type:'application/json'});
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(b);
+  a.download='queue-backup-'+todayStr()+'.json';
+  a.click();
+}
+function applyBackup(o){
+  if(!o||!Array.isArray(o.pairs)||!Array.isArray(o.signups))return alert('Неверный файл копии');
+  if(!confirm('Заменить ВСЕ текущие данные копией ('+o.pairs.length+' пар, '+o.signups.length+' записей)?'))return;
+  db={pairs:o.pairs,signups:o.signups};save();render();
+}
+function loadBackup(inp){
+  const f=inp.files[0];if(!f)return;
+  const r=new FileReader();
+  r.onload=()=>{try{applyBackup(JSON.parse(r.result))}catch(e){alert('Не удалось прочитать файл')}};
+  r.readAsText(f);
+}
+function restoreLocal(){
+  const v=localStorage.getItem('queue_backup');
+  if(!v)return alert('В этом браузере нет сохранённой копии');
+  applyBackup(JSON.parse(v));
+}
+let bkStatus=null;
+async function loadStatus(){
+  try{bkStatus=await (await fetch('/api/backup-status')).json();if(ui.tab==='admin')render();}catch(e){}
+}
+const _vAdmin=vAdmin;
+vAdmin=function(){
+  let st='';
+  if(bkStatus){
+    st=!bkStatus.enabled?'<div class="mu">Авто-бэкап на GitHub: выключен</div>'
+      :bkStatus.last_error?'<div class="mu" style="color:#f87171">Авто-бэкап на GitHub: ошибка — '+esc(bkStatus.last_error)+'</div>'
+      :'<div class="mu" style="color:#34d399">Авто-бэкап на GitHub: включён'+(bkStatus.last_ok?', последний '+bkStatus.last_ok:'')+'</div>';
+  }
+  return _vAdmin()+`<div class="card"><h3>Резервная копия</h3>
+  <div class="mu" style="margin-bottom:6px">Сейчас: пар — ${db.pairs.length}, записей — ${db.signups.length}.</div>${st}
+  <div class="row" style="margin-top:10px">
+    <button onclick="dlBackup()">⬇ Скачать копию</button>
+    <label class="tab" style="cursor:pointer">⬆ Загрузить из файла<input type="file" accept=".json,application/json" style="display:none" onchange="loadBackup(this)"></label>
+    <button class="g" onclick="restoreLocal()">↩ Из копии в браузере</button>
+  </div></div>`;
+};
+loadStatus();setInterval(loadStatus,30000);
+if(ui.tab==='admin')render();
+</script>
+</body>"""
+
+
 @app.get("/")
 def index():
     with lock:
@@ -317,5 +464,6 @@ def index():
     html = html.replace("</body>", TAIL, 1)
     return Response(html, mimetype="text/html")
 
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=True)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
