@@ -1,4 +1,4 @@
-import base64, json, os, tempfile, threading, time, urllib.request, urllib.error
+import base64, json, os, tempfile, threading, time, urllib.request, urllib.error, urllib.parse
 from flask import Flask, jsonify, request, Response
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -8,16 +8,29 @@ EMPTY = {"pairs": [], "signups": []}
 lock = threading.Lock()
 app = Flask(__name__)
 
-# ---------- резервное хранилище на GitHub ----------
+# ---------- Настройки Telegram ----------
+TG_TOKEN = os.environ.get("TG_TOKEN", "")
+TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
+
+def send_telegram(msg):
+    if not TG_TOKEN or not TG_CHAT_ID:
+        return
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
+    data = urllib.parse.urlencode({"chat_id": TG_CHAT_ID, "text": msg, "parse_mode": "HTML"}).encode()
+    try:
+        urllib.request.urlopen(url, data=data, timeout=5)
+    except Exception as e:
+        print("Ошибка отправки в Telegram:", e)
+
+# ---------- Резервное хранилище на GitHub ----------
 GH_TOKEN = os.environ.get("GITHUB_TOKEN", "")
-GH_REPO = os.environ.get("GITHUB_REPO", "")          # например: ivan/queue-backup
+GH_REPO = os.environ.get("GITHUB_REPO", "")
 GH_PATH = os.environ.get("GITHUB_PATH", "data.json")
 GH_BRANCH = os.environ.get("GITHUB_BRANCH", "main")
 GH_ON = bool(GH_TOKEN and GH_REPO)
 GH_URL = f"https://api.github.com/repos/{GH_REPO}/contents/{GH_PATH}"
 status = {"enabled": GH_ON, "last_ok": None, "last_error": None}
 dirty = threading.Event()
-
 
 def gh(method, url, body=None):
     req = urllib.request.Request(
@@ -33,7 +46,6 @@ def gh(method, url, body=None):
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.loads(r.read().decode())
 
-
 def gh_pull():
     try:
         info = gh("GET", f"{GH_URL}?ref={GH_BRANCH}")
@@ -42,7 +54,6 @@ def gh_pull():
             return None
         raise
     return json.loads(base64.b64decode(info["content"]).decode("utf-8"))
-
 
 def gh_push(data):
     sha = None
@@ -60,11 +71,10 @@ def gh_push(data):
         body["sha"] = sha
     gh("PUT", GH_URL, body)
 
-
 def pusher():
     while True:
         dirty.wait()
-        time.sleep(10)          # собираем серию правок в один коммит
+        time.sleep(10)
         dirty.clear()
         try:
             with lock:
@@ -76,8 +86,7 @@ def pusher():
             time.sleep(60)
             dirty.set()
 
-
-# ---------- локальное хранилище ----------
+# ---------- Локальное хранилище ----------
 def load():
     try:
         with open(DATA_FILE, encoding="utf-8") as f:
@@ -85,14 +94,12 @@ def load():
     except (FileNotFoundError, json.JSONDecodeError):
         return dict(EMPTY)
 
-
 def store(data):
     os.makedirs(DATA_DIR, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=DATA_DIR, suffix=".tmp")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
     os.replace(tmp, DATA_FILE)
-
 
 def startup():
     if GH_ON:
@@ -106,33 +113,52 @@ def startup():
                 status["last_error"] = "restore: " + str(e)
         threading.Thread(target=pusher, daemon=True).start()
 
-
 startup()
-
 
 @app.get("/api/state")
 def get_state():
     with lock:
         return jsonify(load())
 
-
 @app.put("/api/state")
 def put_state():
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or "pairs" not in data or "signups" not in data:
         return jsonify(error="bad state"), 400
+    
+    old_data = load()
+    
     with lock:
         store({"pairs": data["pairs"], "signups": data["signups"]})
     if GH_ON:
         dirty.set()
-    return jsonify(ok=True)
 
+    # --- Логика уведомлений ---
+    old_signups = old_data.get("signups", [])
+    new_signups = data.get("signups", [])
+    
+    if len(new_signups) > len(old_signups):
+        old_ids = {s["id"] for s in old_signups}
+        added = [s for s in new_signups if s["id"] not in old_ids]
+        
+        for s in added:
+            # Находим название пары и задания для красивого уведомления
+            pair = next((p for p in data["pairs"] if p["id"] == s["pairId"]), None)
+            task = next((t for t in pair["tasks"] if t["id"] == s["taskId"]), None) if pair else None
+            
+            pair_name = pair.get("subject") or pair.get("name") if pair else "Неизвестная пара"
+            task_name = task.get("name") if task else "Неизвестное задание"
+            
+            msg = f"🔔 <b>Новая запись!</b>\n👤 <b>Кто:</b> {s['name']}\n📚 <b>Предмет:</b> {pair_name}\n📝 <b>Задание:</b> {task_name}"
+            send_telegram(msg)
+
+    return jsonify(ok=True)
 
 @app.get("/api/backup-status")
 def backup_status():
     return jsonify(status)
 
-# Вставляем весь HTML прямо в код
+# ---------- Встроенный HTML ----------
 HTML_CONTENT = r"""<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -455,7 +481,6 @@ if(ui.tab==='admin')render();
 </script>
 </body>"""
 
-
 @app.get("/")
 def index():
     with lock:
@@ -463,7 +488,6 @@ def index():
     html = HTML_CONTENT.replace("<script>", HEAD % state + "\n<script>", 1)
     html = html.replace("</body>", TAIL, 1)
     return Response(html, mimetype="text/html")
-
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
