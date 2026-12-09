@@ -30,7 +30,6 @@ GH_BRANCH = os.environ.get("GITHUB_BRANCH", "main")
 GH_ON = bool(GH_TOKEN and GH_REPO)
 GH_URL = f"https://api.github.com/repos/{GH_REPO}/contents/{GH_PATH}"
 status = {"enabled": GH_ON, "last_ok": None, "last_error": None}
-dirty = threading.Event()
 
 def gh(method, url, body=None):
     req = urllib.request.Request(
@@ -71,21 +70,6 @@ def gh_push(data):
         body["sha"] = sha
     gh("PUT", GH_URL, body)
 
-def pusher():
-    while True:
-        dirty.wait()
-        time.sleep(10)
-        dirty.clear()
-        try:
-            with lock:
-                data = load()
-            gh_push(data)
-            status.update(last_ok=time.strftime("%Y-%m-%d %H:%M:%S"), last_error=None)
-        except Exception as e:
-            status["last_error"] = str(e)
-            time.sleep(60)
-            dirty.set()
-
 # ---------- Локальное хранилище ----------
 def load():
     try:
@@ -111,7 +95,6 @@ def startup():
                     print("Данные восстановлены из GitHub")
             except Exception as e:
                 status["last_error"] = "restore: " + str(e)
-        threading.Thread(target=pusher, daemon=True).start()
 
 startup()
 
@@ -130,8 +113,16 @@ def put_state():
     
     with lock:
         store({"pairs": data["pairs"], "signups": data["signups"]})
+    
+    # --- Принудительный бэкап сразу ---
     if GH_ON:
-        dirty.set()
+        try:
+            gh_push({"pairs": data["pairs"], "signups": data["signups"]})
+            status.update(last_ok=time.strftime("%Y-%m-%d %H:%M:%S"), last_error=None)
+            print("Бэкап на GitHub успешно выполнен.")
+        except Exception as e:
+            status["last_error"] = str(e)
+            print("ОШИБКА БЭКАПА:", e)
 
     # --- Логика уведомлений ---
     old_signups = old_data.get("signups", [])
@@ -142,7 +133,6 @@ def put_state():
         added = [s for s in new_signups if s["id"] not in old_ids]
         
         for s in added:
-            # Находим название пары и задания для красивого уведомления
             pair = next((p for p in data["pairs"] if p["id"] == s["pairId"]), None)
             task = next((t for t in pair["tasks"] if t["id"] == s["taskId"]), None) if pair else None
             
