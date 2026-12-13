@@ -204,7 +204,9 @@ def daily_summary_worker():
     while True:
         try:
             now = datetime.now()
-            if now.hour == 13 and now.minute == 15 and now.strftime("%Y-%m-%d") != last_sent_date:
+            # Проверяем, что текущее время больше или равно 13:15 UTC (16:15 МСК)
+            # и что мы сегодня еще не отправляли сводку
+            if (now.hour > 13 or (now.hour == 13 and now.minute >= 15)) and now.strftime("%Y-%m-%d") != last_sent_date:
                 data = load()
                 tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d")
                 upcoming_pairs = [p for p in data.get("pairs", []) if p.get("date") == tomorrow and not p.get("reserve")]
