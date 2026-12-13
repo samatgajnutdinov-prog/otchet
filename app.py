@@ -156,17 +156,40 @@ def gh_pull():
 
 def gh_push(data):
     sha = None
+    # 1. Пытаемся получить SHA существующего файла
     try:
-        sha = gh("GET", f"{GH_URL}?ref={GH_BRANCH}")["sha"]
+        req = urllib.request.Request(
+            f"{GH_URL}?ref={GH_BRANCH}",
+            headers={"Authorization": f"Bearer {GH_TOKEN}", "Accept": "application/vnd.github+json", "User-Agent": "queue-backup"}
+        )
+        with urllib.request.urlopen(req, timeout=20) as r:
+            res = json.loads(r.read().decode())
+            sha = res.get("sha")
     except urllib.error.HTTPError as e:
-        if e.code != 404: raise
+        if e.code == 404:
+            sha = None  # Файла нет — это нормально, создадим новый
+        else:
+            raise e # Другая ошибка (например, 401 — неверный токен)
+
+    # 2. Формируем тело запроса
     body = {
         "message": "backup " + time.strftime("%Y-%m-%d %H:%M:%S"),
         "content": base64.b64encode(json.dumps(data, ensure_ascii=False, indent=1).encode()).decode(),
         "branch": GH_BRANCH,
     }
-    if sha: body["sha"] = sha
-    gh("PUT", GH_URL, body)
+    # 3. Если файл существует, обязательно добавляем SHA
+    if sha:
+        body["sha"] = sha
+    
+    # 4. Отправляем PUT запрос
+    req_put = urllib.request.Request(
+        GH_URL,
+        data=json.dumps(body).encode(),
+        method="PUT",
+        headers={"Authorization": f"Bearer {GH_TOKEN}", "Accept": "application/vnd.github+json", "User-Agent": "queue-backup", "Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(req_put, timeout=20) as r:
+        return json.loads(r.read().decode())
 
 def load():
     try:
