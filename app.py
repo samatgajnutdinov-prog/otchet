@@ -13,8 +13,7 @@ lock = threading.Lock()
 app = Flask(__name__)
 
 # ---------- Настройки Telegram ----------
-TG_TOKEN = os.environ.get("TG_TOKEN", "")
-# Больше не используем TG_CHAT_ID, теперь бот собирает всех сам!
+TG_TOKEN = os.environ.get("TG_TOKEN", "").strip()
 
 def load_subs():
     try:
@@ -28,10 +27,13 @@ def save_subs(subs):
         json.dump(list(set(subs)), f)
 
 def send_telegram_to_all(msg):
-    if not TG_TOKEN: return
+    if not TG_TOKEN:
+        print("ОШИБКА: TG_TOKEN пуст!")
+        return
     subs = load_subs()
+    print(f"Попытка рассылки для {len(subs)} подписчиков...")
     if not subs:
-        print("Нет подписчиков для рассылки.")
+        print("Список подписчиков пуст (никто не нажал /start).")
         return
         
     url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
@@ -39,33 +41,42 @@ def send_telegram_to_all(msg):
         data = urllib.parse.urlencode({"chat_id": chat_id, "text": msg, "parse_mode": "HTML"}).encode()
         try:
             urllib.request.urlopen(url, data=data, timeout=5)
+            print(f"Успешно отправлено для {chat_id}")
         except Exception as e:
-            print(f"Ошибка отправки в Telegram для {chat_id}:", e)
+            print(f"Ошибка отправки для {chat_id}:", e)
+
+def force_test_telegram():
+    print("=== ЗАПУЩЕН ПРИНУДИТЕЛЬНЫЙ ТЕСТ TELEGRAM ===")
+    msg = "🧪 <b>Тестовое сообщение!</b>\nЕсли вы это видите, значит бот работает."
+    send_telegram_to_all(msg)
+    return {"status": "ok", "message": "Тест вызван. Проверьте логи Render."}
 
 def telegram_polling_worker():
-    """Фоновый процесс: проверяет новые сообщения боту и сохраняет ID отправителей."""
+    print("=== ЗАПУСК ФОНОВОГО ПОТОКА TELEGRAM ===")
+    if not TG_TOKEN:
+        print("ОШИБКА: TG_TOKEN пуст!")
+        return
+
     last_update_id = 0
     while True:
-        if TG_TOKEN:
-            try:
-                url = f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates?offset={last_update_id + 1}&timeout=10"
-                req = urllib.request.urlopen(url, timeout=15)
-                res = json.loads(req.read().decode())
-                
-                if res.get("ok") and res.get("result"):
-                    subs = load_subs()
-                    for update in res["result"]:
-                        last_update_id = update["update_id"]
-                        if "message" in update and "chat" in update["message"]:
-                            cid = update["message"]["chat"]["id"]
-                            name = update["message"]["chat"].get("first_name", "Пользователь")
-                            if cid not in subs:
-                                subs.append(cid)
-                                print(f"Новый подписчик: {name} (ID: {cid})")
-                    save_subs(subs)
-            except Exception as e:
-                pass # Тихо игнорируем ошибки сети
-        time.sleep(2)
+        try:
+            url = f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates?offset={last_update_id + 1}&timeout=10"
+            req = urllib.request.urlopen(url, timeout=15)
+            res = json.loads(req.read().decode())
+            
+            if res.get("ok") and res.get("result"):
+                subs = load_subs()
+                for update in res["result"]:
+                    last_update_id = update["update_id"]
+                    if "message" in update and "chat" in update["message"]:
+                        cid = update["message"]["chat"]["id"]
+                        name = update["message"]["chat"].get("first_name", "Пользователь")
+                        if cid not in subs:
+                            subs.append(cid)
+                            print(f"!!! НОВЫЙ ПОДПИСЧИК: {name} (ID: {cid}) !!!")
+                save_subs(subs)
+        except Exception as e:
+            time.sleep(5)
 
 # ---------- Остальные настройки (Google, GitHub) ----------
 SHEET_ID = "1NAO_sRLevFTpRgJ8z1st-rmrAsMYhiI69-NlRZ9ui8A"
@@ -169,20 +180,6 @@ def store(data):
         json.dump(data, f, ensure_ascii=False)
     os.replace(tmp, DATA_FILE)
 
-def startup():
-    if GH_ON:
-        if not os.path.exists(DATA_FILE):
-            try:
-                data = gh_pull()
-                if data:
-                    store(data)
-            except Exception as e:
-                status["last_error"] = "restore: " + str(e)
-    
-    # Запускаем фоновые потоки
-    threading.Thread(target=telegram_polling_worker, daemon=True).start()
-    threading.Thread(target=daily_summary_worker, daemon=True).start()
-
 def build_queue_text(pair, data):
     tasks = {t["id"]: t for t in pair.get("tasks", [])}
     signups = [s for s in data.get("signups", []) if s.get("pairId") == pair["id"] and not s.get("done")]
@@ -204,9 +201,8 @@ def daily_summary_worker():
     while True:
         try:
             now = datetime.now()
-            # Проверяем, что текущее время больше или равно 13:15 UTC (16:15 МСК)
-            # и что мы сегодня еще не отправляли сводку
-            if (now.hour > 13 or (now.hour == 13 and now.minute >= 25)) and now.strftime("%Y-%m-%d") != last_sent_date:
+            # 13:15 UTC = 16:15 МСК
+            if (now.hour > 13 or (now.hour == 13 and now.minute >= 15)) and now.strftime("%Y-%m-%d") != last_sent_date:
                 data = load()
                 tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d")
                 upcoming_pairs = [p for p in data.get("pairs", []) if p.get("date") == tomorrow and not p.get("reserve")]
@@ -220,14 +216,33 @@ def daily_summary_worker():
                     last_sent_date = now.strftime("%Y-%m-%d")
         except Exception as e:
             print("Ошибка в рассылке:", e)
-        time.sleep(3600)
+        time.sleep(60)
+
+def startup():
+    print("=== ЗАПУСК ПРИЛОЖЕНИЯ ===")
+    if GH_ON:
+        if not os.path.exists(DATA_FILE):
+            try:
+                data = gh_pull()
+                if data:
+                    store(data)
+            except Exception as e:
+                status["last_error"] = "restore: " + str(e)
+    
+    threading.Thread(target=telegram_polling_worker, daemon=True).start()
+    threading.Thread(target=daily_summary_worker, daemon=True).start()
 
 startup()
 
+# ---------- Маршруты ----------
 @app.get("/api/state")
 def get_state():
     with lock:
         return jsonify(load())
+
+@app.get("/api/test-telegram")
+def test_telegram_route():
+    return jsonify(force_test_telegram())
 
 @app.put("/api/state")
 def put_state():
