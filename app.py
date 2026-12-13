@@ -204,7 +204,7 @@ def daily_summary_worker():
     while True:
         try:
             now = datetime.now()
-            if now.hour == 18 and now.strftime("%Y-%m-%d") != last_sent_date:
+            if now.hour == 13 and now.minute == 15 and now.strftime("%Y-%m-%d") != last_sent_date:
                 data = load()
                 tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d")
                 upcoming_pairs = [p for p in data.get("pairs", []) if p.get("date") == tomorrow and not p.get("reserve")]
