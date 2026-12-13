@@ -297,7 +297,7 @@ def startup():
             print("Ошибка восстановления из GitHub:", e)
             status["last_error"] = "restore: " + str(e)
     
-    # Запускаем фоновые потоки
+    # Запускаем фоновые потоки (они не начнут работу, пока startup не завершится)
     threading.Thread(target=telegram_polling_worker, daemon=True).start()
     threading.Thread(target=daily_summary_worker, daemon=True).start()
 # ---------- Маршруты ----------
