@@ -8,6 +8,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", BASE)
 DATA_FILE = os.path.join(DATA_DIR, "data.json")
 SUBS_FILE = os.path.join(DATA_DIR, "telegram_users.json")
+SUMMARY_FILE = os.path.join(DATA_DIR, "last_summary.txt")
 EMPTY = {"pairs": [], "signups": []}
 lock = threading.Lock()
 app = Flask(__name__)
@@ -78,7 +79,7 @@ def telegram_polling_worker():
         except Exception as e:
             time.sleep(5)
 
-# ---------- Остальные настройки (Google, GitHub) ----------
+# ---------- Настройки Google Sheets ----------
 SHEET_ID = "1NAO_sRLevFTpRgJ8z1st-rmrAsMYhiI69-NlRZ9ui8A"
 SHEET_NAME = "Очередь"
 CRED_PATH = r"C:\Users\samat\OneDrive\Desktop\templates\credentials.json"
@@ -126,6 +127,7 @@ def sync_to_google(data):
     except Exception as e:
         print("Ошибка синхронизации с Google:", e)
 
+# ---------- Настройки GitHub ----------
 GH_TOKEN = os.environ.get("GITHUB_TOKEN", "")
 GH_REPO = os.environ.get("GITHUB_REPO", "")
 GH_PATH = os.environ.get("GITHUB_PATH", "data.json")
@@ -197,15 +199,24 @@ def build_queue_text(pair, data):
 
 def daily_summary_worker():
     time.sleep(10)
-    last_sent_date = ""
     while True:
         try:
             now = datetime.now()
+            today_str = now.strftime("%Y-%m-%d")
+            
+            # Проверяем, отправляли ли уже сегодня
+            already_sent = False
+            if os.path.exists(SUMMARY_FILE):
+                with open(SUMMARY_FILE, "r") as f:
+                    if f.read().strip() == today_str:
+                        already_sent = True
+            
             # 13:15 UTC = 16:15 МСК
-            if (now.hour > 13 or (now.hour == 13 and now.minute >= 15)) and now.strftime("%Y-%m-%d") != last_sent_date:
+            if (now.hour > 13 or (now.hour == 13 and now.minute >= 15)) and not already_sent:
                 data = load()
                 tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d")
                 upcoming_pairs = [p for p in data.get("pairs", []) if p.get("date") == tomorrow and not p.get("reserve")]
+                
                 if upcoming_pairs:
                     msg = f"🔔 <b>Напоминание!</b>\nЗавтра ({tomorrow}) сдача:\n\n"
                     for p in upcoming_pairs:
@@ -213,9 +224,14 @@ def daily_summary_worker():
                         msg += f"📚 <b>{subj}</b>\n"
                         msg += build_queue_text(p, data) + "\n\n"
                     send_telegram_to_all(msg)
-                    last_sent_date = now.strftime("%Y-%m-%d")
+                    print(f"Сводка на {tomorrow} отправлена!")
+                
+                # Сохраняем дату, чтобы не спамить
+                with open(SUMMARY_FILE, "w") as f:
+                    f.write(today_str)
+                    
         except Exception as e:
-            print("Ошибка в рассылке:", e)
+            print("Ошибка в ежедневной рассылке:", e)
         time.sleep(60)
 
 def startup():
