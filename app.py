@@ -285,19 +285,21 @@ def daily_summary_worker():
 def startup():
     print("=== ЗАПУСК ПРИЛОЖЕНИЯ ===")
     if GH_ON:
-        if not os.path.exists(DATA_FILE):
-            try:
-                data = gh_pull()
-                if data:
-                    store(data)
-            except Exception as e:
-                status["last_error"] = "restore: " + str(e)
+        try:
+            # Всегда пытаемся скачать данные из GitHub при старте
+            data = gh_pull()
+            if data:
+                store(data)
+                print("Данные успешно восстановлены из GitHub при запуске.")
+            else:
+                print("Файл на GitHub не найден. Начинаем с чистого листа.")
+        except Exception as e:
+            print("Ошибка восстановления из GitHub:", e)
+            status["last_error"] = "restore: " + str(e)
     
+    # Запускаем фоновые потоки
     threading.Thread(target=telegram_polling_worker, daemon=True).start()
     threading.Thread(target=daily_summary_worker, daemon=True).start()
-
-startup()
-
 # ---------- Маршруты ----------
 @app.get("/api/state")
 def get_state():
