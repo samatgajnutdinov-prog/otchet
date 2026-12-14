@@ -284,6 +284,7 @@ def daily_summary_worker():
 
 def startup():
     print("=== ЗАПУСК ПРИЛОЖЕНИЯ ===")
+    print(f"GH_ON={GH_ON}, GH_REPO={GH_REPO}, GH_BRANCH={GH_BRANCH}, GH_PATH={GH_PATH}")
     if GH_ON:
         try:
             print(f"Пытаюсь скачать: {GH_URL}?ref={GH_BRANCH}")
@@ -294,7 +295,7 @@ def startup():
             else:
                 print("Файл на GitHub не найден (404).")
         except Exception as e:
-            print("Ошибка восстановления из GitHub:", e)
+            print("Ошибка восстановления из GitHub:", repr(e))
             status["last_error"] = "restore: " + str(e)
     threading.Thread(target=telegram_polling_worker, daemon=True).start()
     threading.Thread(target=daily_summary_worker, daemon=True).start()
