@@ -286,18 +286,16 @@ def startup():
     print("=== ЗАПУСК ПРИЛОЖЕНИЯ ===")
     if GH_ON:
         try:
-            # Всегда пытаемся скачать данные из GitHub при старте
+            print(f"Пытаюсь скачать: {GH_URL}?ref={GH_BRANCH}")
             data = gh_pull()
             if data:
                 store(data)
-                print("Данные успешно восстановлены из GitHub при запуске.")
+                print(f"Данные восстановлены. Пар: {len(data.get('pairs',[]))}, записей: {len(data.get('signups',[]))}")
             else:
-                print("Файл на GitHub не найден. Начинаем с чистого листа.")
+                print("Файл на GitHub не найден (404).")
         except Exception as e:
             print("Ошибка восстановления из GitHub:", e)
             status["last_error"] = "restore: " + str(e)
-    
-    # Запускаем фоновые потоки (они не начнут работу, пока startup не завершится)
     threading.Thread(target=telegram_polling_worker, daemon=True).start()
     threading.Thread(target=daily_summary_worker, daemon=True).start()
 # ---------- Маршруты ----------
