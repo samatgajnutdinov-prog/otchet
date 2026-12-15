@@ -241,26 +241,43 @@ def sync_to_google(data):
 push_event = threading.Event()
 
 
+def do_push():
+    """Одна попытка выгрузки на GitHub (+Google). Возвращает (ok, текст_ошибки)."""
+    with lock:
+        data = load()
+        meta = load_meta()
+    payload = {"pairs": data["pairs"], "signups": data["signups"], "rev": data["rev"]}
+    ok, err = True, None
+    if GH_ON:
+        try:
+            gh_put_file(GH_PATH, payload)
+            gh_put_file(GH_META_PATH, meta)
+            status.update(last_ok=time.strftime("%Y-%m-%d %H:%M:%S"), last_error=None)
+            print(f"GitHub push OK: {GH_REPO}@{GH_BRANCH}:{GH_PATH} (rev {data['rev']})")
+        except Exception as e:
+            ok, err = False, err_text(e)
+            status["last_error"] = err
+            print("Ошибка записи на GitHub:", err)
+    else:
+        ok, err = False, "GitHub выключен: не заданы GITHUB_TOKEN и/или GITHUB_REPO"
+        status["last_error"] = err
+    sync_to_google(payload)
+    return ok, err
+
+
 def persist_worker():
     while True:
         push_event.wait()
         time.sleep(PUSH_DELAY)   # ждём, пока серия правок закончится
         push_event.clear()
-        with lock:
-            data = load()
-            meta = load_meta()
-        payload = {"pairs": data["pairs"], "signups": data["signups"], "rev": data["rev"]}
-        if GH_ON:
-            try:
-                gh_put_file(GH_PATH, payload)
-                gh_put_file(GH_META_PATH, meta)
-                status.update(last_ok=time.strftime("%Y-%m-%d %H:%M:%S"), last_error=None)
-            except Exception as e:
-                status["last_error"] = err_text(e)
-                print("Ошибка записи на GitHub:", status["last_error"])
-                time.sleep(10)
-                push_event.set()  # повторим позже
-        sync_to_google(payload)
+        try:
+            ok, _ = do_push()
+        except Exception as e:  # поток не должен умирать
+            print("persist_worker:", repr(e))
+            ok = False
+        if not ok and GH_ON:
+            time.sleep(30)
+            push_event.set()  # повторим позже
 
 
 # ======================================================================
@@ -281,11 +298,19 @@ def send_telegram_to_all(msg):
     if not subs:
         print("Подписчиков нет (никто не нажал /start).")
         return
+    parts, cur = [], ""
+    for line in msg.split("\n"):
+        if len(cur) + len(line) + 1 > 3500 and cur:
+            parts.append(cur)
+            cur = ""
+        cur += line + "\n"
+    parts.append(cur)
     for chat_id in subs:
-        try:
-            tg_call("sendMessage", {"chat_id": chat_id, "text": msg, "parse_mode": "HTML"}, timeout=10)
-        except Exception as e:
-            print(f"Ошибка отправки для {chat_id}:", repr(e))
+        for part in parts:
+            try:
+                tg_call("sendMessage", {"chat_id": chat_id, "text": part.strip(), "parse_mode": "HTML"}, timeout=10)
+            except Exception as e:
+                print(f"Ошибка отправки для {chat_id}:", repr(e))
 
 
 def notify(msg):
@@ -373,6 +398,42 @@ def build_queue_text(pair, data):
     )
 
 
+def build_tasks_text(pair, data):
+    """Список «по заданиям» — в том же порядке, что на вкладке «По заданиям» на сайте:
+    задания по приоритету, внутри задания сначала переносы, потом по времени записи.
+    Нумерация сквозная (1, 2, 3 ... через все задания пары)."""
+    esc = html.escape
+    tasks = sorted(pair.get("tasks", []), key=prio)  # sorted стабилен, как и на сайте
+    # Личный порядок сдачи каждого человека: по приоритету заданий (как «очередь людей» на сайте)
+    task_by_id = {t["id"]: t for t in tasks}
+    own = {}
+    for s in data.get("signups", []):
+        t = task_by_id.get(s.get("taskId"))
+        if s.get("pairId") == pair["id"] and t and not s.get("done"):
+            own.setdefault(str(s["name"]).lower(), []).append((prio(t), s.get("time", 0), t["id"], t["name"]))
+    for v in own.values():
+        v.sort(key=lambda i: (i[0], i[1]))
+    lines, n = [], 0
+    for t in tasks:
+        su = [s for s in data.get("signups", [])
+              if s.get("pairId") == pair["id"] and s.get("taskId") == t["id"] and not s.get("done")]
+        if not su:
+            continue
+        su.sort(key=lambda s: (not s.get("carried"), s.get("time", 0)))
+        lines.append(f"\n📝 <b>{esc(str(t['name']))}</b>")
+        for s in su:
+            n += 1
+            mark = " (перенос)" if s.get("carried") else ""
+            seq = own.get(str(s["name"]).lower(), [])
+            extra = ""
+            if len(seq) > 1:
+                pos = next((i for i, x in enumerate(seq, 1) if x[2] == t["id"]), 0)
+                order = " → ".join(esc(str(x[3])) for x in seq)
+                extra = f" — <i>{pos}-е из {len(seq)}: {order}</i>"
+            lines.append(f"{n}. {esc(str(s['name']))}{mark}{extra}")
+    return "\n".join(lines).strip() or "Никто не записан."
+
+
 def daily_summary_worker():
     time.sleep(10)
     while True:
@@ -395,7 +456,7 @@ def daily_summary_worker():
                         msg = f"🔔 <b>Напоминание!</b>\nЗавтра ({tomorrow}) сдача:\n\n"
                         for p in pairs:
                             msg += f"📚 <b>{html.escape(str(p.get('subject') or p.get('name')))}</b>\n"
-                            msg += build_queue_text(p, data) + "\n\n"
+                            msg += build_tasks_text(p, data) + "\n\n"
                         send_telegram_to_all(msg)
                         print(f"Сводка на {tomorrow} отправлена")
         except Exception as e:
@@ -517,6 +578,14 @@ def test_telegram_route():
     return jsonify(status="ok", subscribers=len(load_meta()["subs"]))
 
 
+@app.get("/api/force-backup")
+def force_backup():
+    if not hmac.compare_digest(request.args.get("pw", "").encode(), ADMIN_PASSWORD.encode()):
+        return jsonify(error="forbidden"), 403
+    ok, err = do_push()
+    return jsonify(ok=ok, error=err, repo=GH_REPO, branch=GH_BRANCH, path=GH_PATH, token_set=bool(GH_TOKEN))
+
+
 @app.get("/api/backup-status")
 def backup_status():
     return jsonify(status)
@@ -585,7 +654,7 @@ const INIT=/*__INIT__*/;
 const BK='queue_backup';
 let db={pairs:INIT.pairs||[],signups:INIT.signups||[]};
 let rev=INIT.rev||0;
-let ui={tab:'tasks',pair:null,admin:false,sel:[]};
+let ui={tab:'tasks',pair:null,admin:false,sel:[],pw:''};
 const uid=()=>Math.random().toString(36).slice(2,9);
 // детерминированный id: два клиента, одновременно создающие «одно и то же», получат одинаковый id
 function hid(s){let h=5381;for(const c of s)h=((h<<5)+h+c.charCodeAt(0))|0;return (h>>>0).toString(36)}
@@ -847,6 +916,7 @@ function vAdmin(){
     <button onclick="dlBackup()">⬇ Скачать копию</button>
     <label class="tab" style="cursor:pointer">⬆ Загрузить из файла<input type="file" accept=".json,application/json" style="display:none" onchange="loadBackup(this)"></label>
     <button class="g" onclick="restoreLocal()">↩ Из копии в браузере</button>
+    <button class="g" onclick="forceBackup()">☁ Отправить на GitHub сейчас</button>
   </div></div>`;
 }
 function setPr(id,v){const t=taskById(pairById(ui.pair),id);if(!t)return;t.priority=v===''?null:+v;save();render()}
@@ -875,6 +945,13 @@ function restoreLocal(){
   if(!v)return alert('В этом браузере нет сохранённой копии');
   applyBackup(JSON.parse(v));
 }
+async function forceBackup(){
+  try{
+    const j=await (await fetch('/api/force-backup?pw='+encodeURIComponent(ui.pw))).json();
+    alert(j.ok?'Успешно записано на GitHub':'ОШИБКА: '+j.error+'\n\nрепозиторий: '+j.repo+'\nветка: '+j.branch+'\nфайл: '+j.path);
+    loadStatus();
+  }catch(e){alert('Нет связи с сервером')}
+}
 async function loadStatus(){
   try{bkStatus=await (await fetch('/api/backup-status')).json();if(ui.tab==='admin'&&!document.activeElement?.matches('input'))render()}catch(e){}
 }
@@ -886,7 +963,7 @@ async function unlock(){
   const p=prompt('Пароль администратора');if(p===null)return;
   try{
     const r=await fetch('/api/admin-check',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p})});
-    if(r.ok){ui.admin=true;go('admin');loadStatus()}else alert('Неверно');
+    if(r.ok){ui.admin=true;ui.pw=p;go('admin');loadStatus()}else alert('Неверно');
   }catch(e){alert('Нет связи с сервером')}
 }
 document.getElementById('logo').onclick=()=>{clicks++;clearTimeout(ct);ct=setTimeout(()=>clicks=0,1500);if(clicks>=5){clicks=0;unlock()}};
