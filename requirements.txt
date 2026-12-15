@@ -1,10 +1,4 @@
-flask
-pandas
-gspread
-google-auth
-flask
-gspread
-google-auth
-gunicorn
 flask>=3.0
 gunicorn>=22.0
+gspread>=6.0
+google-auth>=2.0
