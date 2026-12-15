@@ -539,108 +539,6 @@ HTML_CONTENT = r"""<!DOCTYPE html>
 <style>
 :root{--bg:#0f1220;--card:#181c33;--ac:#7c5cff;--ac2:#22d3ee;--tx:#e8eaf6;--mu:#8b90b3;--ok:#34d399;--warn:#fbbf24}
 *{box-sizing:border-box}
-body{margin:0;font-family:Inter,system-ui,SМСК
-            if (now.hour > 13 or (now.hour == 13 and now.minute >= 15)) and not already_sent:
-                data = load()
-                tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d")
-                upcoming_pairs = [p for p in data.get("pairs", []) if p.get("date") == tomorrow and not p.get("reserve")]
-                
-                if upcoming_pairs:
-                    msg = f"🔔 <b>Напоминание!</b>\nЗавтра ({tomorrow}) сдача:\n\n"
-                    for p in upcoming_pairs:
-                        subj = p.get("subject") or p.get("name")
-                        msg += f"📚 <b>{subj}</b>\n"
-                        msg += build_queue_text(p, data) + "\n\n"
-                    send_telegram_to_all(msg)
-                    print(f"Сводка на {tomorrow} отправлена!")
-                
-                # Сохраняем дату, чтобы не спамить
-                with open(SUMMARY_FILE, "w") as f:
-                    f.write(today_str)
-                    
-        except Exception as e:
-            print("Ошибка в ежедневной рассылке:", e)
-        time.sleep(60)
-
-def startup():
-    print("=== ЗАПУСК ПРИЛОЖЕНИЯ ===")
-    print(f"GH_ON={GH_ON}, GH_REPO={GH_REPO}, GH_BRANCH={GH_BRANCH}, GH_PATH={GH_PATH}")
-    if GH_ON:
-        try:
-            print(f"Пытаюсь скачать: {GH_URL}?ref={GH_BRANCH}")
-            data = gh_pull()
-            if data:
-                store(data)
-                print(f"Данные восстановлены. Пар: {len(data.get('pairs',[]))}, записей: {len(data.get('signups',[]))}")
-            else:
-                print("Файл на GitHub не найден (404).")
-        except Exception as e:
-            print("Ошибка восстановления из GitHub:", repr(e))
-            status["last_error"] = "restore: " + str(e)
-    threading.Thread(target=telegram_polling_worker, daemon=True).start()
-    threading.Thread(target=daily_summary_worker, daemon=True).start()
-# ---------- Маршруты ----------
-@app.get("/api/state")
-def get_state():
-    with lock:
-        return jsonify(load())
-
-@app.get("/api/test-telegram")
-def test_telegram_route():
-    return jsonify(force_test_telegram())
-
-@app.put("/api/state")
-def put_state():
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict) or "pairs" not in data or "signups" not in data:
-        return jsonify(error="bad state"), 400
-    
-    old_data = load()
-    with lock:
-        store({"pairs": data["pairs"], "signups": data["signups"]})
-    
-    if GH_ON:
-        try:
-            gh_push({"pairs": data["pairs"], "signups": data["signups"]})
-            status.update(last_ok=time.strftime("%Y-%m-%d %H:%M:%S"), last_error=None)
-        except Exception as e:
-            status["last_error"] = str(e)
-
-    sync_to_google({"pairs": data["pairs"], "signups": data["signups"]})
-
-    old_signups = old_data.get("signups", [])
-    new_signups = data.get("signups", [])
-    
-    if len(new_signups) > len(old_signups):
-        old_ids = {s["id"] for s in old_signups}
-        added = [s for s in new_signups if s["id"] not in old_ids]
-        for s in added:
-            pair = next((p for p in data["pairs"] if p["id"] == s["pairId"]), None)
-            task = next((t for t in pair["tasks"] if t["id"] == s["taskId"]), None) if pair else None
-            p_name = pair.get("subject") or pair.get("name") if pair else "Неизвестно"
-            t_name = task.get("name") if task else "Неизвестно"
-            msg = f"🔔 <b>Новая запись!</b>\n👤 <b>Кто:</b> {s['name']}\n📚 <b>Предмет:</b> {p_name}\n📝 <b>Задание:</b> {t_name}"
-            send_telegram_to_all(msg)
-    
-    elif len(new_signups) < len(old_signups):
-        send_telegram_to_all("🗑 <b>Кто-то отменил запись.</b>")
-
-    return jsonify(ok=True)
-
-@app.get("/api/backup-status")
-def backup_status():
-    return jsonify(status)
-
-# ---------- Встроенный HTML ----------
-HTML_CONTENT = r"""<!DOCTYPE html>
-<html lang="ru">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Очередность на сдачу</title>
-<style>
-:root{--bg:#0f1220;--card:#181c33;--ac:#7c5cff;--ac2:#22d3ee;--tx:#e8eaf6;--mu:#8b90b3;--ok:#34d399;--warn:#fbbf24}
-*{box-sizing:border-box}
 body{margin:0;font-family:Inter,system-ui,Segoe UI,sans-serif;background:radial-gradient(1200px 600px at 10% -10%,#262a5a 0,transparent 60%),var(--bg);color:var(--tx);min-height:100vh}
 .wrap{max-width:980px;margin:0 auto;padding:24px 16px 60px}
 h1{margin:0;font-size:28px;background:linear-gradient(90deg,var(--ac),var(--ac2));-webkit-background-clip:text;color:transparent;cursor:pointer;user-select:none;display:inline-block}
@@ -671,6 +569,7 @@ button:hover{filter:brightness(1.15)}
 .done .place{background:var(--ok)}
 .mu{color:var(--mu);font-size:13px}
 .grow{flex:1}
+#sync{position:fixed;right:12px;bottom:10px;font-size:12px;padding:4px 10px;border-radius:999px;background:#5b2230;color:#fff;display:none}
 </style>
 </head>
 <body>
@@ -680,15 +579,81 @@ button:hover{filter:brightness(1.15)}
   <div class="tabs" id="tabs"></div>
   <div id="view"></div>
 </div>
+<div id="sync">⚠ нет связи с сервером, повторяю…</div>
 <script>
-const PASS='admin';
-const KEY='queue_v2';
-let db=JSON.parse(localStorage.getItem(KEY)||'null')||{pairs:[],signups:[]};
+const INIT=/*__INIT__*/;
+const BK='queue_backup';
+let db={pairs:INIT.pairs||[],signups:INIT.signups||[]};
+let rev=INIT.rev||0;
 let ui={tab:'tasks',pair:null,admin:false,sel:[]};
-const save=()=>localStorage.setItem(KEY,JSON.stringify(db));
 const uid=()=>Math.random().toString(36).slice(2,9);
-const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+// детерминированный id: два клиента, одновременно создающие «одно и то же», получат одинаковый id
+function hid(s){let h=5381;for(const c of s)h=((h<<5)+h+c.charCodeAt(0))|0;return (h>>>0).toString(36)}
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// JSON с отсортированными ключами — для надёжного сравнения объектов
+const sj=o=>JSON.stringify(o,(k,v)=>v&&typeof v==='object'&&!Array.isArray(v)?Object.keys(v).sort().reduce((a,x)=>(a[x]=v[x],a),{}):v);
+let synced=sj(db);
 
+// ---------- Синхронизация с сервером ----------
+let saving=false,dirty=false,lastSave=0;
+const syncBadge=on=>{document.getElementById('sync').style.display=on?'block':'none'};
+
+function mergeColl(base,mine,theirs){
+  const B=new Map(base.map(x=>[x.id,x])),M=new Map(mine.map(x=>[x.id,x])),out=[],seen=new Set();
+  for(const t of theirs){
+    seen.add(t.id);
+    const b=B.get(t.id),m=M.get(t.id);
+    if(b&&!m)continue;                                   // я удалил
+    if(b&&m&&sj(m)!==sj(b))out.push(m);                  // я изменил
+    else out.push(t);                                    // не трогал — берём серверную версию
+  }
+  for(const m of mine)if(!seen.has(m.id)&&!B.has(m.id))out.push(m);   // я добавил
+  return out;
+}
+function mergeState(base,mine,theirs){
+  const pairs=mergeColl(base.pairs,mine.pairs,theirs.pairs);
+  const ids=new Set(pairs.map(p=>p.id));
+  const signups=mergeColl(base.signups,mine.signups,theirs.signups).filter(s=>ids.has(s.pairId));
+  return {pairs,signups};
+}
+function save(){
+  dirty=true;lastSave=Date.now();
+  try{if(db.pairs.length)localStorage.setItem(BK,JSON.stringify(db))}catch(e){}
+  flush();
+}
+async function flush(){
+  if(saving)return;saving=true;
+  try{
+    while(dirty){
+      dirty=false;
+      const sent=sj(db);let r;
+      try{
+        r=await fetch('/api/state',{method:'PUT',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({pairs:db.pairs,signups:db.signups,baseRev:rev})});
+      }catch(e){dirty=true;syncBadge(true);break}
+      if(r.status===409){            // кто-то записал раньше нас — сливаем изменения и повторяем
+        const j=await r.json(),srv={pairs:j.state.pairs,signups:j.state.signups};
+        db=mergeState(JSON.parse(synced),db,srv);
+        rev=j.state.rev;synced=sj(srv);dirty=true;render();continue;
+      }
+      if(!r.ok){dirty=true;syncBadge(true);break}
+      const j=await r.json();rev=j.rev;synced=sent;syncBadge(false);
+    }
+  }finally{saving=false}
+}
+setInterval(()=>{if(dirty&&!saving)flush()},5000);
+setInterval(async()=>{
+  if(dirty||saving||Date.now()-lastSave<2500)return;
+  const a=document.activeElement;
+  if(a&&(a.tagName==='INPUT'||a.tagName==='SELECT'))return;
+  try{
+    const s=await (await fetch('/api/state',{cache:'no-store'})).json();
+    if(dirty||saving)return;
+    if(s.rev!==rev){db={pairs:s.pairs,signups:s.signups};rev=s.rev;synced=sj(db);render()}
+  }catch(e){}
+},5000);
+
+// ---------- Даты ----------
 const pad=n=>String(n).padStart(2,'0');
 const ymd=d=>`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
 const todayStr=()=>ymd(new Date());
@@ -702,6 +667,7 @@ function pairLabel(p){
   return p.date?`${subj} · ${fmtDate(p.date)} (${wd(p.date)})`:subj;
 }
 
+// ---------- Логика очереди ----------
 function numOf(name){const m=String(name).match(/(\d+)\s*$/);return m?+m[1]:null}
 function prio(t){
   if(t.priority!==null&&t.priority!==undefined&&t.priority!=='')return +t.priority;
@@ -717,13 +683,13 @@ function nextPair(subject,today){
 }
 function getReserve(subject){
   let r=db.pairs.find(p=>p.reserve&&subjOf(p)===subject.trim().toLowerCase());
-  if(!r){r={id:uid(),name:subject,subject,date:null,reserve:true,tasks:[]};db.pairs.push(r)}
+  if(!r){r={id:'r'+hid(subject.trim().toLowerCase()),name:subject,subject,date:null,reserve:true,tasks:[]};db.pairs.push(r)}
   return r;
 }
 function moveSignup(s,src,dst){
   const t=taskById(src,s.taskId);if(!t){return}
   let dt=dst.tasks.find(x=>x.name.trim().toLowerCase()===t.name.trim().toLowerCase());
-  if(!dt){dt={id:uid(),name:t.name,priority:t.priority??null};dst.tasks.push(dt)}
+  if(!dt){dt={id:'t'+hid(dst.id+'|'+t.name.trim().toLowerCase()),name:t.name,priority:t.priority??null};dst.tasks.push(dt)}
   const dup=db.signups.some(x=>x.pairId===dst.id&&x.taskId===dt.id&&x.name.toLowerCase()===s.name.toLowerCase());
   db.signups=db.signups.filter(x=>x.id!==s.id);
   if(!dup)db.signups.push({...s,pairId:dst.id,taskId:dt.id,carried:true,done:false});
@@ -732,7 +698,7 @@ function maintain(){
   const today=todayStr();let ch=false;
   db.pairs.filter(p=>p.reserve).forEach(r=>{
     const t=nextPair(r.subject||r.name,today);
-    if(t){db.signups.filter(s=>s.pairId===r.id).forEach(s=>moveSignup(s,r,t));ch=true}
+    if(t&&db.signups.some(s=>s.pairId===r.id)){db.signups.filter(s=>s.pairId===r.id).forEach(s=>moveSignup(s,r,t));ch=true}
   });
   db.pairs.filter(p=>!p.reserve&&p.date&&p.date<today).sort((a,b)=>a.date.localeCompare(b.date)).forEach(p=>{
     const pend=db.signups.filter(s=>s.pairId===p.id&&!s.done);
@@ -746,8 +712,9 @@ function maintain(){
     return !(p.date&&addDays(p.date,2)<=today);
   });
   const ids=new Set(db.pairs.map(p=>p.id));
+  const sb=db.signups.length;
   db.signups=db.signups.filter(s=>ids.has(s.pairId));
-  if(db.pairs.length!==before)ch=true;
+  if(db.pairs.length!==before||db.signups.length!==sb)ch=true;
   if(ch)save();
   return ch;
 }
@@ -775,12 +742,16 @@ function sortedPairs(){
     return a.date.localeCompare(b.date);
   });
 }
+
+// ---------- Отрисовка ----------
 function render(){
+  const nmEl=document.getElementById('nm'),keep=nmEl?nmEl.value:'';   // не теряем введённое имя
   const tabs=[['tasks','По заданиям'],['people','Очередь людей'],['signup','Записаться'],['pairs','Пары']];
   if(ui.admin)tabs.push(['admin','⚙ Админ']);
   document.getElementById('tabs').innerHTML=tabs.map(([k,n])=>`<div class="tab ${ui.tab===k?'on':''}" onclick="go('${k}')">${n}</div>`).join('');
   if(!pairById(ui.pair))ui.pair=sortedPairs()[0]?.id||null;
   document.getElementById('view').innerHTML=({tasks:vTasks,people:vPeople,signup:vSignup,pairs:vPairs,admin:vAdmin}[ui.tab])();
+  if(keep){const e=document.getElementById('nm');if(e)e.value=keep}
 }
 const go=t=>{ui.tab=t;render()};
 function pairPicker(){
@@ -812,12 +783,12 @@ function vSignup(){
   const p=pairById(ui.pair);let h=pairPicker();if(!p)return h;
   if(!p.tasks.length)return h+'<div class="card mu">Сначала добавь задания (вкладка «Пары»).</div>';
   return h+`<div class="card"><h3>Запись на сдачу</h3>
-  <div class="row"><input id="nm" placeholder="Имя" style="min-width:220px"></div>
+  <div class="row"><input id="nm" placeholder="Имя" maxlength="60" style="min-width:220px"></div>
   <div class="mu" style="margin-bottom:8px">Выбери одно или несколько заданий:</div>
   <div class="chips" style="margin-bottom:14px">${p.tasks.map(t=>`<div class="chip ${ui.sel.includes(t.id)?'on':''}" onclick="tog('${t.id}')">${esc(t.name)}</div>`).join('')}</div>
   <button onclick="doSign()">Записаться</button></div>`;
 }
-function tog(id){const n=document.getElementById('nm')?.value;ui.sel=ui.sel.includes(id)?ui.sel.filter(x=>x!==id):[...ui.sel,id];render();if(n)document.getElementById('nm').value=n}
+function tog(id){ui.sel=ui.sel.includes(id)?ui.sel.filter(x=>x!==id):[...ui.sel,id];render()}
 function doSign(){
   const name=document.getElementById('nm').value.trim();
   if(!name||!ui.sel.length)return alert('Введи имя и выбери задания');
@@ -829,7 +800,7 @@ function doSign(){
   ui.sel=[];save();go('people');
 }
 function unsign(id){db.signups=db.signups.filter(s=>s.id!==id);save();render()}
-function toggleDone(id){const s=db.signups.find(x=>x.id===id);s.done=!s.done;save();render()}
+function toggleDone(id){const s=db.signups.find(x=>x.id===id);if(!s)return;s.done=!s.done;save();render()}
 
 function vPairs(){
   const p=pairById(ui.pair);
@@ -850,68 +821,43 @@ function addPair(){
   const np={id:uid(),name:n,subject:n,date:d,tasks};
   db.pairs.push(np);ui.pair=np.id;maintain();save();render();
 }
-function addTask(){const n=document.getElementById('tn').value.trim();if(!n)return;pairById(ui.pair).tasks.push({id:uid(),name:n,priority:null});save();render()}
+function addTask(){const n=document.getElementById('tn').value.trim();const p=pairById(ui.pair);if(!n||!p)return;p.tasks.push({id:uid(),name:n,priority:null});save();render()}
 
+// ---------- Админка ----------
+let bkStatus=null;
 function vAdmin(){
-  let h=pairPicker();const p=pairById(ui.pair);if(!p)return h;
-  return h+`<div class="card"><h3>Приоритеты заданий</h3>
+  let h=pairPicker();const p=pairById(ui.pair);
+  let body='';
+  if(p)body=`<div class="card"><h3>Приоритеты заданий</h3>
   <div class="mu" style="margin-bottom:10px">Меньше число = сдают раньше. Пусто = авто (100 − номер задания). Например: реферат 1, доклад 2, python 4 → 3…</div>
   ${p.tasks.map(t=>`<div class="item"><div class="grow">${esc(t.name)} <span class="mu">(сейчас ${prio(t)})</span></div>
   <input type="number" style="width:90px" value="${t.priority??''}" placeholder="авто" onchange="setPr('${t.id}',this.value)">
   <button class="d" onclick="delTask('${t.id}')">✕</button></div>`).join('')||'<div class="mu">Нет заданий</div>'}</div>
-  <div class="card"><button class="d" onclick="delPair()">Удалить эту пару</button> <button class="g" onclick="if(confirm('Сбросить все данные?')){db={pairs:[],signups:[]};save();render()}">Сбросить всё</button></div>`;
+  <div class="card"><button class="d" onclick="delPair()">Удалить эту пару</button> <button class="g" onclick="resetAll()">Сбросить всё</button></div>`;
+  let st='';
+  if(bkStatus){
+    st=!bkStatus.enabled?'<div class="mu">Авто-бэкап на GitHub: выключен (не заданы GITHUB_TOKEN / GITHUB_REPO)</div>'
+      :bkStatus.last_error?'<div class="mu" style="color:#f87171">Авто-бэкап на GitHub: ошибка — '+esc(bkStatus.last_error)+'</div>'
+      :'<div class="mu" style="color:#34d399">Авто-бэкап на GitHub: включён'+(bkStatus.last_ok?', последний '+esc(bkStatus.last_ok):'')+'</div>';
+    if(bkStatus.last_pull)st+='<div class="mu">При старте сервера: '+esc(bkStatus.last_pull)+'</div>';
+  }
+  return h+body+`<div class="card"><h3>Резервная копия</h3>
+  <div class="mu" style="margin-bottom:6px">Сейчас: пар — ${db.pairs.length}, записей — ${db.signups.length}.</div>${st}
+  <div class="row" style="margin-top:10px">
+    <button onclick="dlBackup()">⬇ Скачать копию</button>
+    <label class="tab" style="cursor:pointer">⬆ Загрузить из файла<input type="file" accept=".json,application/json" style="display:none" onchange="loadBackup(this)"></label>
+    <button class="g" onclick="restoreLocal()">↩ Из копии в браузере</button>
+  </div></div>`;
 }
-function setPr(id,v){const t=taskById(pairById(ui.pair),id);t.priority=v===''?null:+v;save();render()}
+function setPr(id,v){const t=taskById(pairById(ui.pair),id);if(!t)return;t.priority=v===''?null:+v;save();render()}
 function delTask(id){const p=pairById(ui.pair);p.tasks=p.tasks.filter(t=>t.id!==id);db.signups=db.signups.filter(s=>s.taskId!==id);save();render()}
 function delPair(){if(!confirm('Удалить пару?'))return;db.signups=db.signups.filter(s=>s.pairId!==ui.pair);db.pairs=db.pairs.filter(p=>p.id!==ui.pair);save();ui.pair=null;render()}
-
-let clicks=0,ct;
-function unlock(){
-  if(ui.admin)return;
-  const p=prompt('Пароль администратора');
-  if(p===PASS){ui.admin=true;go('admin')}else if(p!==null)alert('Неверно');
-}
-document.getElementById('logo').onclick=()=>{clicks++;clearTimeout(ct);ct=setTimeout(()=>clicks=0,1500);if(clicks>=5){clicks=0;unlock()}};
-if(location.hash==='#admin')unlock();
-maintain();render();
-setInterval(()=>{if(maintain())render()},60000);
-</script>
-</body>
-</html>"""
-
-HEAD = r"""<script>
-(function(){
-  const KEY='queue_v2', BK='queue_backup';
-  const init=%s;
-  const rawSet=Storage.prototype.setItem;
-  rawSet.call(localStorage,KEY,JSON.stringify(init));
-  if(init.pairs&&init.pairs.length)rawSet.call(localStorage,BK,JSON.stringify(init));
-  Storage.prototype.setItem=function(k,v){
-    rawSet.call(this,k,v);
-    if(k===KEY){
-      try{const o=JSON.parse(v);if(o.pairs&&o.pairs.length)rawSet.call(this,BK,v);}catch(e){}
-      fetch('/api/state',{method:'PUT',headers:{'Content-Type':'application/json'},body:v,keepalive:true}).catch(()=>{});
-    }
-  };
-})();
-</script>"""
-
-TAIL = r"""<script>
-setInterval(async()=>{
-  const a=document.activeElement;
-  if(a&&(a.tagName==='INPUT'||a.tagName==='SELECT'))return;
-  try{
-    const r=await fetch('/api/state',{cache:'no-store'});const s=await r.json();
-    if(JSON.stringify(s)!==JSON.stringify(db)){db=s;render();}
-  }catch(e){}
-},5000);
+function resetAll(){if(confirm('Сбросить все данные?')){db={pairs:[],signups:[]};save();render()}}
 
 function dlBackup(){
   const b=new Blob([JSON.stringify(db,null,2)],{type:'application/json'});
   const a=document.createElement('a');
-  a.href=URL.createObjectURL(b);
-  a.download='queue-backup-'+todayStr()+'.json';
-  a.click();
+  a.href=URL.createObjectURL(b);a.download='queue-backup-'+todayStr()+'.json';a.click();
 }
 function applyBackup(o){
   if(!o||!Array.isArray(o.pairs)||!Array.isArray(o.signups))return alert('Неверный файл копии');
@@ -925,42 +871,47 @@ function loadBackup(inp){
   r.readAsText(f);
 }
 function restoreLocal(){
-  const v=localStorage.getItem('queue_backup');
+  const v=localStorage.getItem(BK);
   if(!v)return alert('В этом браузере нет сохранённой копии');
   applyBackup(JSON.parse(v));
 }
-let bkStatus=null;
 async function loadStatus(){
-  try{bkStatus=await (await fetch('/api/backup-status')).json();if(ui.tab==='admin')render();}catch(e){}
+  try{bkStatus=await (await fetch('/api/backup-status')).json();if(ui.tab==='admin'&&!document.activeElement?.matches('input'))render()}catch(e){}
 }
-const _vAdmin=vAdmin;
-vAdmin=function(){
-  let st='';
-  if(bkStatus){
-    st=!bkStatus.enabled?'<div class="mu">Авто-бэкап на GitHub: выключен</div>'
-      :bkStatus.last_error?'<div class="mu" style="color:#f87171">Авто-бэкап на GitHub: ошибка — '+esc(bkStatus.last_error)+'</div>'
-      :'<div class="mu" style="color:#34d399">Авто-бэкап на GitHub: включён'+(bkStatus.last_ok?', последний '+bkStatus.last_ok:'')+'</div>';
-  }
-  return _vAdmin()+`<div class="card"><h3>Резервная копия</h3>
-  <div class="mu" style="margin-bottom:6px">Сейчас: пар — ${db.pairs.length}, записей — ${db.signups.length}.</div>${st}
-  <div class="row" style="margin-top:10px">
-    <button onclick="dlBackup()">⬇ Скачать копию</button>
-    <label class="tab" style="cursor:pointer">⬆ Загрузить из файла<input type="file" accept=".json,application/json" style="display:none" onchange="loadBackup(this)"></label>
-    <button class="g" onclick="restoreLocal()">↩ Из копии в браузере</button>
-  </div></div>`;
-};
+
+// ---------- Вход в админку (5 кликов по заголовку или #admin) ----------
+let clicks=0,ct;
+async function unlock(){
+  if(ui.admin)return;
+  const p=prompt('Пароль администратора');if(p===null)return;
+  try{
+    const r=await fetch('/api/admin-check',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p})});
+    if(r.ok){ui.admin=true;go('admin');loadStatus()}else alert('Неверно');
+  }catch(e){alert('Нет связи с сервером')}
+}
+document.getElementById('logo').onclick=()=>{clicks++;clearTimeout(ct);ct=setTimeout(()=>clicks=0,1500);if(clicks>=5){clicks=0;unlock()}};
+if(location.hash==='#admin')unlock();
+
+maintain();render();
+setInterval(()=>{if(maintain())render()},60000);
 loadStatus();setInterval(loadStatus,30000);
-if(ui.tab==='admin')render();
 </script>
-</body>"""
+</body>
+</html>"""
+
 
 @app.get("/")
 def index():
     with lock:
         state = json.dumps(load(), ensure_ascii=False).replace("</", "<\\/")
-    html = HTML_CONTENT.replace("<script>", HEAD % state + "\n<script>", 1)
-    html = html.replace("</body>", TAIL, 1)
-    return Response(html, mimetype="text/html")
+    page = HTML_CONTENT.replace("/*__INIT__*/", state, 1)
+    resp = Response(page, mimetype="text/html")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+# Запуск при импорте — работает и под gunicorn (раньше startup() не вызывался вообще)
+startup()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
