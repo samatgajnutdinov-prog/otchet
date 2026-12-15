@@ -1,117 +1,224 @@
-import base64, json, os, tempfile, threading, time, urllib.request, urllib.error, urllib.parse
-from datetime import datetime, timedelta
+import base64, hmac, html, json, os, re, tempfile, threading, time
+import urllib.request, urllib.error, urllib.parse
+from datetime import datetime, timedelta, timezone
 from flask import Flask, jsonify, request, Response
-import gspread
-from google.oauth2.service_account import Credentials
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None
+
+# ======================================================================
+#  Настройки (всё секретное — только через переменные окружения Render)
+# ======================================================================
+def env(name, default=""):
+    """Читает переменную окружения и убирает пробелы/переводы строк по краям
+    (частая причина «Bad credentials» при копировании токена)."""
+    return os.environ.get(name, default).strip()
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.environ.get("DATA_DIR", BASE)
+DATA_DIR = env("DATA_DIR", BASE)
 DATA_FILE = os.path.join(DATA_DIR, "data.json")
-SUBS_FILE = os.path.join(DATA_DIR, "telegram_users.json")
-SUMMARY_FILE = os.path.join(DATA_DIR, "last_summary.txt")
-EMPTY = {"pairs": [], "signups": []}
-lock = threading.Lock()
+META_FILE = os.path.join(DATA_DIR, "meta.json")  # подписчики Telegram + дата последней сводки
+
+ADMIN_PASSWORD = env("ADMIN_PASSWORD", "admin")
+TG_TOKEN = env("TG_TOKEN")
+TZ_NAME = env("TZ_NAME", "Europe/Moscow")
+SUMMARY_HOUR, SUMMARY_MINUTE = 16, 15  # во сколько по TZ_NAME слать сводку
+PUSH_DELAY = 5  # секунд «успокоения» перед отправкой на GitHub/Google (склеивает частые правки)
+
+GH_TOKEN = env("GITHUB_TOKEN")
+GH_REPO = env("GITHUB_REPO")
+GH_BRANCH = env("GITHUB_BRANCH", "main")
+GH_PATH = env("GITHUB_PATH", "data.json")
+GH_META_PATH = env("GITHUB_META_PATH", "meta.json")
+GH_ON = bool(GH_TOKEN and GH_REPO)
+
+SHEET_ID = env("SHEET_ID", "1NAO_sRLevFTpRgJ8z1st-rmrAsMYhiI69-NlRZ9ui8A")
+SHEET_NAME = env("SHEET_NAME", "Очередь")
+
+lock = threading.RLock()
 app = Flask(__name__)
+app.json.sort_keys = False  # иначе Flask сортирует ключи и ломает сравнение на клиенте
+app.json.ensure_ascii = False
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 
-# ---------- Настройки Telegram ----------
-TG_TOKEN = os.environ.get("TG_TOKEN", "").strip()
+status = {
+    "enabled": GH_ON,
+    "last_ok": None,
+    "last_error": None,
+    "last_pull": None,   # что произошло при старте: восстановились ли данные из GitHub
+}
 
-def load_subs():
+
+def now_local():
+    if ZoneInfo:
+        try:
+            return datetime.now(ZoneInfo(TZ_NAME))
+        except Exception:
+            pass
+    return datetime.now(timezone(timedelta(hours=3)))
+
+
+# ======================================================================
+#  Локальное хранилище (на бесплатном Render диск стирается при каждом
+#  перезапуске/«засыпании» — поэтому источник истины это GitHub)
+# ======================================================================
+def empty_state():
+    return {"pairs": [], "signups": [], "rev": 0}
+
+
+def load():
     try:
-        with open(SUBS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except:
-        return []
+        with open(DATA_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            return empty_state()
+        d.setdefault("pairs", [])
+        d.setdefault("signups", [])
+        d.setdefault("rev", 0)
+        return d
+    except (FileNotFoundError, json.JSONDecodeError):
+        return empty_state()
 
-def save_subs(subs):
-    with open(SUBS_FILE, "w", encoding="utf-8") as f:
-        json.dump(list(set(subs)), f)
 
-def send_telegram_to_all(msg):
-    if not TG_TOKEN:
-        print("ОШИБКА: TG_TOKEN пуст!")
-        return
-    subs = load_subs()
-    print(f"Попытка рассылки для {len(subs)} подписчиков...")
-    if not subs:
-        print("Список подписчиков пуст (никто не нажал /start).")
-        return
-        
-    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
-    for chat_id in subs:
-        data = urllib.parse.urlencode({"chat_id": chat_id, "text": msg, "parse_mode": "HTML"}).encode()
+def atomic_write(path, obj):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def store(data):
+    atomic_write(DATA_FILE, data)
+
+
+def load_meta():
+    try:
+        with open(META_FILE, encoding="utf-8") as f:
+            m = json.load(f)
+        if isinstance(m, dict):
+            m.setdefault("subs", [])
+            m.setdefault("last_summary", "")
+            return m
+    except (FileNotFoundError, json.JSONDecodeError):
+        pass
+    return {"subs": [], "last_summary": ""}
+
+
+def save_meta(meta):
+    atomic_write(META_FILE, meta)
+    push_event.set()  # отправим и на GitHub, чтобы подписчики не терялись
+
+
+# ======================================================================
+#  GitHub
+# ======================================================================
+def gh_url(path):
+    return f"https://api.github.com/repos/{GH_REPO}/contents/{urllib.parse.quote(path)}"
+
+
+def gh_request(method, url, body=None):
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode() if body is not None else None,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {GH_TOKEN}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "queue-backup",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        # Тело ответа GitHub содержит настоящую причину (Bad credentials, Not Found и т.д.)
         try:
-            urllib.request.urlopen(url, data=data, timeout=5)
-            print(f"Успешно отправлено для {chat_id}")
-        except Exception as e:
-            print(f"Ошибка отправки для {chat_id}:", e)
+            detail = json.loads(e.read().decode()).get("message", "")
+        except Exception:
+            detail = ""
+        e.gh_message = detail
+        raise
 
-def force_test_telegram():
-    print("=== ЗАПУЩЕН ПРИНУДИТЕЛЬНЫЙ ТЕСТ TELEGRAM ===")
-    msg = "🧪 <b>Тестовое сообщение!</b>\nЕсли вы это видите, значит бот работает."
-    send_telegram_to_all(msg)
-    return {"status": "ok", "message": "Тест вызван. Проверьте логи Render."}
 
-def telegram_polling_worker():
-    print("=== ЗАПУСК ФОНОВОГО ПОТОКА TELEGRAM ===")
-    if not TG_TOKEN:
-        print("ОШИБКА: TG_TOKEN пуст!")
-        return
+def gh_get_file(path):
+    """Возвращает (объект, sha) или (None, None), если файла нет."""
+    try:
+        info = gh_request("GET", f"{gh_url(path)}?ref={urllib.parse.quote(GH_BRANCH)}")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None, None
+        raise
+    if info.get("content"):
+        raw = base64.b64decode(info["content"])
+    else:  # файлы > 1 МБ API отдаёт без content — берём через download_url
+        with urllib.request.urlopen(info["download_url"], timeout=20) as r:
+            raw = r.read()
+    return json.loads(raw.decode("utf-8")), info.get("sha")
 
-    last_update_id = 0
-    while True:
+
+def gh_put_file(path, obj, retries=3):
+    for attempt in range(retries):
+        _, sha = gh_get_file(path)
+        body = {
+            "message": "backup " + time.strftime("%Y-%m-%d %H:%M:%S"),
+            "content": base64.b64encode(json.dumps(obj, ensure_ascii=False, indent=1).encode()).decode(),
+            "branch": GH_BRANCH,
+        }
+        if sha:
+            body["sha"] = sha
         try:
-            url = f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates?offset={last_update_id + 1}&timeout=10"
-            req = urllib.request.urlopen(url, timeout=15)
-            res = json.loads(req.read().decode())
-            
-            if res.get("ok") and res.get("result"):
-                subs = load_subs()
-                for update in res["result"]:
-                    last_update_id = update["update_id"]
-                    if "message" in update and "chat" in update["message"]:
-                        cid = update["message"]["chat"]["id"]
-                        name = update["message"]["chat"].get("first_name", "Пользователь")
-                        if cid not in subs:
-                            subs.append(cid)
-                            print(f"!!! НОВЫЙ ПОДПИСЧИК: {name} (ID: {cid}) !!!")
-                save_subs(subs)
-        except Exception as e:
-            time.sleep(5)
+            return gh_request("PUT", gh_url(path), body)
+        except urllib.error.HTTPError as e:
+            if e.code in (409, 422) and attempt < retries - 1:  # конфликт sha — пробуем заново
+                time.sleep(1.5)
+                continue
+            raise
+    raise RuntimeError("Не удалось обновить файл на GitHub")
 
-# ---------- Настройки Google Sheets ----------
-SHEET_ID = "1NAO_sRLevFTpRgJ8z1st-rmrAsMYhiI69-NlRZ9ui8A"
-SHEET_NAME = "Очередь"
-CRED_PATH = r"C:\Users\samat\OneDrive\Desktop\templates\credentials.json"
+
+def err_text(e):
+    if isinstance(e, urllib.error.HTTPError):
+        return f"HTTP {e.code}: {getattr(e, 'gh_message', '') or e.reason}"
+    return f"{type(e).__name__}: {e}"
+
+
+# ======================================================================
+#  Google Sheets (необязательно)
+# ======================================================================
 GS_ON = False
 gc = None
 
+
 def init_google():
     global GS_ON, gc
+    creds_json = env("GOOGLE_CREDENTIALS")
+    if not creds_json:
+        return
     try:
-        creds_json = os.environ.get("GOOGLE_CREDENTIALS")
-        if creds_json:
-            creds_dict = json.loads(creds_json)
-            creds = Credentials.from_service_account_info(creds_dict, scopes=["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"])
-        elif os.path.exists(CRED_PATH):
-            creds = Credentials.from_service_account_file(CRED_PATH, scopes=["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"])
-        else:
-            return
+        import gspread
+        from google.oauth2.service_account import Credentials
+        scopes = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
+        creds = Credentials.from_service_account_info(json.loads(creds_json), scopes=scopes)
         gc = gspread.authorize(creds)
         GS_ON = True
     except Exception as e:
-        print("Ошибка подключения к Google Sheets:", e)
+        print("Ошибка подключения к Google Sheets:", repr(e))
 
-init_google()
 
 def sync_to_google(data):
-    if not GS_ON or not gc: return
+    if not GS_ON or not gc:
+        return
     try:
         sheet = gc.open_by_key(SHEET_ID).worksheet(SHEET_NAME)
-        sheet.batch_clear(["A2:Z1000"])
         rows = []
         for pair in data.get("pairs", []):
-            if pair.get("reserve"): continue
+            if pair.get("reserve"):
+                continue
             date = pair.get("date", "")
             subject = pair.get("subject") or pair.get("name", "")
             p_signups = [s for s in data.get("signups", []) if s.get("pairId") == pair.get("id")]
@@ -120,146 +227,319 @@ def sync_to_google(data):
                 rows.append([date, subject, "", ""])
             else:
                 for s in p_signups:
-                    task_name = tasks.get(s.get("taskId"), "Неизвестно")
-                    rows.append([date, subject, task_name, s.get("name")])
+                    rows.append([date, subject, tasks.get(s.get("taskId"), "Неизвестно"), s.get("name")])
+        sheet.batch_clear(["A2:Z1000"])
         if rows:
             sheet.update(values=rows, range_name="A2")
     except Exception as e:
-        print("Ошибка синхронизации с Google:", e)
+        print("Ошибка синхронизации с Google:", repr(e))
 
-# ---------- Настройки GitHub ----------
-GH_TOKEN = os.environ.get("GITHUB_TOKEN", "")
-GH_REPO = os.environ.get("GITHUB_REPO", "")
-GH_PATH = os.environ.get("GITHUB_PATH", "data.json")
-GH_BRANCH = os.environ.get("GITHUB_BRANCH", "main")
-GH_ON = bool(GH_TOKEN and GH_REPO)
-GH_URL = f"https://api.github.com/repos/{GH_REPO}/contents/{GH_PATH}"
-status = {"enabled": GH_ON, "last_ok": None, "last_error": None}
 
-def gh(method, url, body=None):
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode() if body is not None else None,
-        method=method,
-        headers={"Authorization": f"Bearer {GH_TOKEN}", "Accept": "application/vnd.github+json", "User-Agent": "queue-backup"},
-    )
-    with urllib.request.urlopen(req, timeout=20) as r:
+# ======================================================================
+#  Фоновая запись на GitHub / Google (не тормозит ответ сайта)
+# ======================================================================
+push_event = threading.Event()
+
+
+def persist_worker():
+    while True:
+        push_event.wait()
+        time.sleep(PUSH_DELAY)   # ждём, пока серия правок закончится
+        push_event.clear()
+        with lock:
+            data = load()
+            meta = load_meta()
+        payload = {"pairs": data["pairs"], "signups": data["signups"], "rev": data["rev"]}
+        if GH_ON:
+            try:
+                gh_put_file(GH_PATH, payload)
+                gh_put_file(GH_META_PATH, meta)
+                status.update(last_ok=time.strftime("%Y-%m-%d %H:%M:%S"), last_error=None)
+            except Exception as e:
+                status["last_error"] = err_text(e)
+                print("Ошибка записи на GitHub:", status["last_error"])
+                time.sleep(10)
+                push_event.set()  # повторим позже
+        sync_to_google(payload)
+
+
+# ======================================================================
+#  Telegram
+# ======================================================================
+def tg_call(method, params, timeout=15):
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/{method}"
+    data = urllib.parse.urlencode(params).encode()
+    with urllib.request.urlopen(url, data=data, timeout=timeout) as r:
         return json.loads(r.read().decode())
 
-def gh_pull():
-    try:
-        info = gh("GET", f"{GH_URL}?ref={GH_BRANCH}")
-    except urllib.error.HTTPError as e:
-        if e.code == 404: return None
-        raise
-    return json.loads(base64.b64decode(info["content"]).decode("utf-8"))
 
-def gh_push(data, retries=3):
-    url_get = f"{GH_URL}?ref={GH_BRANCH}"
-    url_put = GH_URL
-    
-    for attempt in range(retries):
-        sha = None
-        # 1. Получаем актуальный SHA (если файл существует)
+def send_telegram_to_all(msg):
+    if not TG_TOKEN:
+        print("TG_TOKEN пуст — рассылка пропущена")
+        return
+    subs = load_meta()["subs"]
+    if not subs:
+        print("Подписчиков нет (никто не нажал /start).")
+        return
+    for chat_id in subs:
         try:
-            req = urllib.request.Request(
-                url_get,
-                headers={
-                    "Authorization": f"Bearer {GH_TOKEN}",
-                    "Accept": "application/vnd.github+json",
-                    "User-Agent": "queue-backup"
-                }
-            )
-            with urllib.request.urlopen(req, timeout=20) as r:
-                res = json.loads(r.read().decode())
-                sha = res.get("sha")
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                sha = None  # Файла еще нет
-            else:
-                print(f"Ошибка получения SHA (попытка {attempt+1}): {e}")
-                time.sleep(2)
-                continue
+            tg_call("sendMessage", {"chat_id": chat_id, "text": msg, "parse_mode": "HTML"}, timeout=10)
+        except Exception as e:
+            print(f"Ошибка отправки для {chat_id}:", repr(e))
 
-        # 2. Формируем тело запроса
-        body = {
-            "message": "backup " + time.strftime("%Y-%m-%d %H:%M:%S"),
-            "content": base64.b64encode(json.dumps(data, ensure_ascii=False, indent=1).encode()).decode(),
-            "branch": GH_BRANCH,
-        }
-        if sha:
-            body["sha"] = sha
 
-        # 3. Отправляем PUT запрос
+def notify(msg):
+    threading.Thread(target=send_telegram_to_all, args=(msg,), daemon=True).start()
+
+
+def telegram_polling_worker():
+    if not TG_TOKEN:
+        print("TG_TOKEN пуст — бот отключён")
+        return
+    offset = 0
+    while True:
         try:
-            req_put = urllib.request.Request(
-                url_put,
-                data=json.dumps(body).encode(),
-                method="PUT",
-                headers={
-                    "Authorization": f"Bearer {GH_TOKEN}",
-                    "Accept": "application/vnd.github+json",
-                    "User-Agent": "queue-backup",
-                    "Content-Type": "application/json"
-                }
-            )
-            with urllib.request.urlopen(req_put, timeout=20) as r:
-                return json.loads(r.read().decode())
-        except urllib.error.HTTPError as e:
-            if e.code == 409:
-                print(f"Конфликт 409 при обновлении (попытка {attempt+1}). Повторяем...")
-                time.sleep(2)
-                continue  # Пробуем снова (получим новый SHA)
-            else:
-                print(f"Ошибка отправки (попытка {attempt+1}): {e}")
-                raise e  # Если другая ошибка — выбрасываем исключение
+            res = tg_call("getUpdates", {"offset": offset, "timeout": 25}, timeout=35)
+            for upd in res.get("result", []):
+                offset = upd["update_id"] + 1
+                msg = upd.get("message")
+                if not msg or "chat" not in msg:
+                    continue
+                cid = msg["chat"]["id"]
+                text = (msg.get("text") or "").strip().lower()
+                with lock:
+                    meta = load_meta()
+                    if text.startswith("/stop"):
+                        if cid in meta["subs"]:
+                            meta["subs"].remove(cid)
+                            save_meta(meta)
+                        reply = "Вы отписались от уведомлений. Чтобы вернуться — /start"
+                    else:
+                        if cid not in meta["subs"]:
+                            meta["subs"].append(cid)
+                            save_meta(meta)
+                            print(f"Новый подписчик: {cid}")
+                        reply = "✅ Вы подписаны на уведомления об очереди. Отписаться — /stop"
+                try:
+                    tg_call("sendMessage", {"chat_id": cid, "text": reply}, timeout=10)
+                except Exception as e:
+                    print("Не удалось ответить:", repr(e))
+        except Exception as e:
+            print("Ошибка Telegram polling:", repr(e))
+            time.sleep(5)
 
-    raise Exception("Не удалось обновить файл на GitHub после нескольких попыток")
 
-def load():
-    try:
-        with open(DATA_FILE, encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return dict(EMPTY)
+# ---------- Порядок очереди (тот же алгоритм, что и на сайте) ----------
+def prio(t):
+    p = t.get("priority")
+    if p is not None and p != "":
+        try:
+            return float(p)
+        except (TypeError, ValueError):
+            pass
+    m = re.search(r"(\d+)\s*$", str(t.get("name", "")))
+    return 100 - int(m.group(1)) if m else 100
 
-def store(data):
-    os.makedirs(DATA_DIR, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=DATA_DIR, suffix=".tmp")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
-    os.replace(tmp, DATA_FILE)
+
+def build_queue(pair, data):
+    tasks = {t["id"]: t for t in pair.get("tasks", [])}
+    people = {}
+    for s in data.get("signups", []):
+        if s.get("pairId") != pair["id"] or s.get("done"):
+            continue
+        t = tasks.get(s.get("taskId"))
+        if not t:
+            continue
+        x = people.setdefault(str(s["name"]).lower(), {"name": s["name"], "items": [], "carried": False})
+        x["items"].append((prio(t), s.get("time", 0), t["name"]))
+        x["carried"] = x["carried"] or bool(s.get("carried"))
+    out = []
+    for x in people.values():
+        weakest = max(x["items"], key=lambda i: (i[0], i[1]))
+        x["key"], x["time"] = weakest[0], weakest[1]
+        x["items"].sort(key=lambda i: i[0])
+        out.append(x)
+    out.sort(key=lambda x: (not x["carried"], x["key"], x["time"]))
+    return out
+
 
 def build_queue_text(pair, data):
-    tasks = {t["id"]: t for t in pair.get("tasks", [])}
-    signups = [s for s in data.get("signups", []) if s.get("pairId") == pair["id"] and not s.get("done")]
-    if not signups: return "Никто не записан."
-    by_person = {}
-    for s in signups:
-        name = s["name"]
-        task = tasks.get(s["taskId"], {}).get("name", "?")
-        if name not in by_person: by_person[name] = []
-        by_person[name].append(task)
-    lines = []
-    for i, (name, t_list) in enumerate(by_person.items(), 1):
-        lines.append(f"{i}. {name} — {', '.join(t_list)}")
-    return "\n".join(lines)
+    q = build_queue(pair, data)
+    if not q:
+        return "Никто не записан."
+    esc = html.escape
+    return "\n".join(
+        f"{i}. {esc(str(x['name']))} — {esc(', '.join(n for _, _, n in x['items']))}" for i, x in enumerate(q, 1)
+    )
+
 
 def daily_summary_worker():
     time.sleep(10)
     while True:
         try:
-            now = datetime.now()
-            today_str = now.strftime("%Y-%m-%d")
-            
-            # Проверяем, отправляли ли уже сегодня
-            already_sent = False
-            if os.path.exists(SUMMARY_FILE):
-                with open(SUMMARY_FILE, "r") as f:
-                    if f.read().strip() == today_str:
-                        already_sent = True
-            
-            # 13:15 UTC = 16:15 МСК
+            now = now_local()
+            today = now.strftime("%Y-%m-%d")
+            due = (now.hour, now.minute) >= (SUMMARY_HOUR, SUMMARY_MINUTE)
+            if due:
+                with lock:
+                    meta = load_meta()
+                    already = meta.get("last_summary") == today
+                    if not already:
+                        meta["last_summary"] = today
+                        save_meta(meta)
+                if not already:
+                    data = load()
+                    tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+                    pairs = [p for p in data["pairs"] if p.get("date") == tomorrow and not p.get("reserve")]
+                    if pairs:
+                        msg = f"🔔 <b>Напоминание!</b>\nЗавтра ({tomorrow}) сдача:\n\n"
+                        for p in pairs:
+                            msg += f"📚 <b>{html.escape(str(p.get('subject') or p.get('name')))}</b>\n"
+                            msg += build_queue_text(p, data) + "\n\n"
+                        send_telegram_to_all(msg)
+                        print(f"Сводка на {tomorrow} отправлена")
+        except Exception as e:
+            print("Ошибка в ежедневной рассылке:", repr(e))
+        time.sleep(60)
+
+
+# ======================================================================
+#  Запуск: восстановление данных из GitHub + фоновые потоки
+# ======================================================================
+_started = False
+
+
+def startup():
+    """ВАЖНО: раньше эта функция нигде не вызывалась, поэтому данные из GitHub
+    никогда не подтягивались, а бот и сводки не запускались."""
+    global _started
+    if _started:
+        return
+    _started = True
+    print("=== ЗАПУСК ПРИЛОЖЕНИЯ ===")
+    print(f"GH_ON={GH_ON}, repo={GH_REPO!r}, branch={GH_BRANCH!r}, path={GH_PATH!r}, TG={'on' if TG_TOKEN else 'off'}")
+    init_google()
+    if GH_ON:
+        try:
+            data, _ = gh_get_file(GH_PATH)
+            if data is not None:
+                data.setdefault("rev", 0)
+                data.setdefault("pairs", [])
+                data.setdefault("signups", [])
+                with lock:
+                    store(data)
+                status["last_pull"] = f"ok: пар {len(data['pairs'])}, записей {len(data['signups'])}"
+            else:
+                status["last_pull"] = f"файл {GH_PATH} не найден в ветке {GH_BRANCH} (404) — старт с пустыми данными"
+            meta, _ = gh_get_file(GH_META_PATH)
+            if isinstance(meta, dict):
+                meta.setdefault("subs", [])
+                meta.setdefault("last_summary", "")
+                with lock:
+                    atomic_write(META_FILE, meta)
+        except Exception as e:
+            status["last_pull"] = "ОШИБКА: " + err_text(e)
+            status["last_error"] = "restore: " + err_text(e)
+        print("GitHub pull:", status["last_pull"])
+    for target in (persist_worker, telegram_polling_worker, daily_summary_worker):
+        threading.Thread(target=target, daemon=True).start()
+
+
+# ======================================================================
+#  API
+# ======================================================================
+def valid_list(x):
+    return isinstance(x, list) and all(isinstance(i, dict) and isinstance(i.get("id"), str) for i in x)
+
+
+@app.get("/api/state")
+def get_state():
+    with lock:
+        resp = jsonify(load())
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.put("/api/state")
+def put_state():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not valid_list(body.get("pairs")) or not valid_list(body.get("signups")):
+        return jsonify(error="bad state"), 400
+
+    with lock:
+        old = load()
+        base_rev = body.get("baseRev")
+        if base_rev is not None and base_rev != old["rev"]:
+            # Кто-то успел записать раньше — отдаём клиенту актуальное состояние, он сольёт изменения
+            return jsonify(error="conflict", state=old), 409
+        new = {"pairs": body["pairs"], "signups": body["signups"], "rev": old["rev"] + 1}
+        store(new)
+    push_event.set()
+
+    # ----- Уведомления в Telegram -----
+    old_by_id = {s["id"]: s for s in old["signups"]}
+    new_by_id = {s["id"]: s for s in new["signups"]}
+    pairs_by_id = {p["id"]: p for p in new["pairs"]}
+    for sid, s in new_by_id.items():
+        if sid in old_by_id:
+            continue
+        pair = pairs_by_id.get(s.get("pairId"))
+        task = next((t for t in pair.get("tasks", []) if t["id"] == s.get("taskId")), None) if pair else None
+        p_name = (pair.get("subject") or pair.get("name")) if pair else "Неизвестно"
+        t_name = task.get("name") if task else "Неизвестно"
+        notify(
+            "🔔 <b>Новая запись!</b>\n"
+            f"👤 <b>Кто:</b> {html.escape(str(s.get('name', '')))}\n"
+            f"📚 <b>Предмет:</b> {html.escape(str(p_name))}\n"
+            f"📝 <b>Задание:</b> {html.escape(str(t_name))}"
+        )
+    for sid, s in old_by_id.items():
+        # «отмена» — только если пара осталась (а не удалилась автоматически) и человек не сдал
+        if sid not in new_by_id and s.get("pairId") in pairs_by_id and not s.get("done"):
+            notify(f"🗑 <b>Запись отменена:</b> {html.escape(str(s.get('name', '')))}")
+
+    return jsonify(ok=True, rev=new["rev"])
+
+
+@app.post("/api/admin-check")
+def admin_check():
+    pw = (request.get_json(silent=True) or {}).get("password", "")
+    if hmac.compare_digest(str(pw).encode(), ADMIN_PASSWORD.encode()):
+        return jsonify(ok=True)
+    return jsonify(ok=False), 403
+
+
+@app.get("/api/test-telegram")
+def test_telegram_route():
+    if not hmac.compare_digest(request.args.get("pw", "").encode(), ADMIN_PASSWORD.encode()):
+        return jsonify(error="forbidden"), 403
+    notify("🧪 <b>Тестовое сообщение!</b>\nЕсли вы это видите, значит бот работает.")
+    return jsonify(status="ok", subscribers=len(load_meta()["subs"]))
+
+
+@app.get("/api/backup-status")
+def backup_status():
+    return jsonify(status)
+
+
+@app.get("/healthz")
+def healthz():
+    return "ok"
+
+
+# ======================================================================
+#  Страница
+# ======================================================================
+HTML_CONTENT = r"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Очередность на сдачу</title>
+<style>
+:root{--bg:#0f1220;--card:#181c33;--ac:#7c5cff;--ac2:#22d3ee;--tx:#e8eaf6;--mu:#8b90b3;--ok:#34d399;--warn:#fbbf24}
+*{box-sizing:border-box}
+body{margin:0;font-family:Inter,system-ui,SМСК
             if (now.hour > 13 or (now.hour == 13 and now.minute >= 15)) and not already_sent:
                 data = load()
                 tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d")
