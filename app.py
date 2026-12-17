@@ -355,6 +355,26 @@ def tg_call(method, params, timeout=15):
         return json.loads(r.read().decode())
 
 
+def split_message(msg, limit=3500):
+    parts, cur = [], ""
+    for line in msg.split("\n"):
+        if len(cur) + len(line) + 1 > limit and cur:
+            parts.append(cur)
+            cur = ""
+        cur += line + "\n"
+    parts.append(cur)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def tg_send(chat_id, msg):
+    """Отправляет сообщение в один чат (длинные режет на части)."""
+    for part in split_message(msg):
+        try:
+            tg_call("sendMessage", {"chat_id": chat_id, "text": part, "parse_mode": "HTML"}, timeout=10)
+        except Exception as e:
+            print(f"Ошибка отправки для {chat_id}:", repr(e))
+
+
 def send_telegram_to_all(msg):
     if not TG_TOKEN:
         print("TG_TOKEN пуст — рассылка пропущена")
@@ -363,29 +383,58 @@ def send_telegram_to_all(msg):
     if not subs:
         print("Подписчиков нет (никто не нажал /start).")
         return
-    parts, cur = [], ""
-    for line in msg.split("\n"):
-        if len(cur) + len(line) + 1 > 3500 and cur:
-            parts.append(cur)
-            cur = ""
-        cur += line + "\n"
-    parts.append(cur)
     for chat_id in subs:
-        for part in parts:
-            try:
-                tg_call("sendMessage", {"chat_id": chat_id, "text": part.strip(), "parse_mode": "HTML"}, timeout=10)
-            except Exception as e:
-                print(f"Ошибка отправки для {chat_id}:", repr(e))
+        tg_send(chat_id, msg)
 
 
 def notify(msg):
     threading.Thread(target=send_telegram_to_all, args=(msg,), daemon=True).start()
 
 
+LIST_COMMANDS = {"/list", "/queue", "/список", "/spisok"}
+HELP_TEXT = (
+    "Команды:\n"
+    "/list — список сдающих на ближайшую пару\n"
+    "/start — подписаться на уведомления\n"
+    "/stop — отписаться"
+)
+
+
+def handle_command(cid, text):
+    """Обрабатывает сообщение пользователя боту. Ответ уходит только в его чат."""
+    cmd = text.strip().split()[0].lower().split("@")[0] if text.strip() else ""
+    if cmd in LIST_COMMANDS:
+        tg_send(cid, build_schedule_message(load(), requested=True))
+    elif cmd == "/stop":
+        with lock:
+            meta = load_meta()
+            if cid in meta["subs"]:
+                meta["subs"].remove(cid)
+                save_meta(meta)
+        tg_send(cid, "Вы отписались от уведомлений. Чтобы вернуться — /start")
+    elif cmd == "/start":
+        with lock:
+            meta = load_meta()
+            if cid not in meta["subs"]:
+                meta["subs"].append(cid)
+                save_meta(meta)
+                print(f"Новый подписчик: {cid}")
+        tg_send(cid, "✅ Вы подписаны на уведомления об очереди.\n\n" + HELP_TEXT)
+    else:
+        tg_send(cid, HELP_TEXT)
+
+
 def telegram_polling_worker():
     if not TG_TOKEN:
         print("TG_TOKEN пуст — бот отключён")
         return
+    try:  # меню команд в Telegram
+        cmds = [{"command": "list", "description": "Список сдающих на ближайшую пару"},
+                {"command": "start", "description": "Подписаться на уведомления"},
+                {"command": "stop", "description": "Отписаться"}]
+        tg_call("setMyCommands", {"commands": json.dumps(cmds)}, timeout=10)
+    except Exception as e:
+        print("setMyCommands:", repr(e))
     offset = 0
     while True:
         try:
@@ -395,25 +444,10 @@ def telegram_polling_worker():
                 msg = upd.get("message")
                 if not msg or "chat" not in msg:
                     continue
-                cid = msg["chat"]["id"]
-                text = (msg.get("text") or "").strip().lower()
-                with lock:
-                    meta = load_meta()
-                    if text.startswith("/stop"):
-                        if cid in meta["subs"]:
-                            meta["subs"].remove(cid)
-                            save_meta(meta)
-                        reply = "Вы отписались от уведомлений. Чтобы вернуться — /start"
-                    else:
-                        if cid not in meta["subs"]:
-                            meta["subs"].append(cid)
-                            save_meta(meta)
-                            print(f"Новый подписчик: {cid}")
-                        reply = "✅ Вы подписаны на уведомления об очереди. Отписаться — /stop"
                 try:
-                    tg_call("sendMessage", {"chat_id": cid, "text": reply}, timeout=10)
+                    handle_command(msg["chat"]["id"], msg.get("text") or "")
                 except Exception as e:
-                    print("Не удалось ответить:", repr(e))
+                    print("Ошибка обработки команды:", repr(e))
         except Exception as e:
             print("Ошибка Telegram polling:", repr(e))
             time.sleep(5)
@@ -499,14 +533,42 @@ def build_tasks_text(pair, data):
     return "\n".join(lines).strip() or "Никто не записан."
 
 
+def build_schedule_message(data, requested=False):
+    """Текст «кто что сдаёт». По расписанию — на завтра (None, если пар нет).
+    По запросу — на завтра, а если завтра пар нет, на ближайшую дату."""
+    now = now_local()
+    today = now.strftime("%Y-%m-%d")
+    tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+    real = [p for p in data["pairs"] if p.get("date") and not p.get("reserve")]
+    if not requested:
+        date = tomorrow
+    else:
+        upcoming = sorted({p["date"] for p in real if p["date"] >= today})
+        if not upcoming:
+            return "Предстоящих пар нет."
+        date = tomorrow if tomorrow in upcoming else upcoming[0]
+    pairs = [p for p in real if p["date"] == date]
+    if not pairs:
+        return None
+    if requested:
+        head = "📋 <b>Список сдающих</b>\n"
+        head += ("Завтра" if date == tomorrow else "Сегодня" if date == today else "Ближайшая сдача") + f" ({date}):\n\n"
+    else:
+        head = f"🔔 <b>Напоминание!</b>\nЗавтра ({date}) сдача:\n\n"
+    body = ""
+    for p in pairs:
+        body += f"📚 <b>{html.escape(str(p.get('subject') or p.get('name')))}</b>\n"
+        body += build_tasks_text(p, data) + "\n\n"
+    return head + body
+
+
 def daily_summary_worker():
     time.sleep(10)
     while True:
         try:
             now = now_local()
             today = now.strftime("%Y-%m-%d")
-            due = (now.hour, now.minute) >= (SUMMARY_HOUR, SUMMARY_MINUTE)
-            if due:
+            if (now.hour, now.minute) >= (SUMMARY_HOUR, SUMMARY_MINUTE):
                 with lock:
                     meta = load_meta()
                     already = meta.get("last_summary") == today
@@ -514,16 +576,10 @@ def daily_summary_worker():
                         meta["last_summary"] = today
                         save_meta(meta)
                 if not already:
-                    data = load()
-                    tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d")
-                    pairs = [p for p in data["pairs"] if p.get("date") == tomorrow and not p.get("reserve")]
-                    if pairs:
-                        msg = f"🔔 <b>Напоминание!</b>\nЗавтра ({tomorrow}) сдача:\n\n"
-                        for p in pairs:
-                            msg += f"📚 <b>{html.escape(str(p.get('subject') or p.get('name')))}</b>\n"
-                            msg += build_tasks_text(p, data) + "\n\n"
+                    msg = build_schedule_message(load())
+                    if msg:
                         send_telegram_to_all(msg)
-                        print(f"Сводка на {tomorrow} отправлена")
+                        print("Сводка на завтра отправлена")
         except Exception as e:
             print("Ошибка в ежедневной рассылке:", repr(e))
         time.sleep(60)
