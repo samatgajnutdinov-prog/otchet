@@ -48,6 +48,7 @@ status = {
     "last_ok": None,
     "last_error": None,
     "last_pull": None,   # что произошло при старте: восстановились ли данные из GitHub
+    "last_check": None,  # последняя периодическая сверка с GitHub
 }
 
 
@@ -239,19 +240,28 @@ def sync_to_google(data):
 #  Фоновая запись на GitHub / Google (не тормозит ответ сайта)
 # ======================================================================
 push_event = threading.Event()
+gh_lock = threading.Lock()   # не даём push и pull пересекаться
+gh_sha = {"data": None}      # sha файла data.json, который мы видели/записали последним
 
 
 def do_push():
     """Одна попытка выгрузки на GitHub (+Google). Возвращает (ok, текст_ошибки)."""
-    with lock:
+    ok, err = True, None
+    if GH_ON and not restored and not gh_restore():
+        err = "Данные с GitHub ещё не прочитаны (" + status["last_pull"] + ") — выгрузка отложена, чтобы не затереть сохранённые данные"
+        status["last_error"] = err
+        print(err)
+        return False, err
+    with lock:   # данные читаем ПОСЛЕ восстановления
         data = load()
         meta = load_meta()
     payload = {"pairs": data["pairs"], "signups": data["signups"], "rev": data["rev"]}
-    ok, err = True, None
     if GH_ON:
         try:
-            gh_put_file(GH_PATH, payload)
-            gh_put_file(GH_META_PATH, meta)
+            with gh_lock:
+                res = gh_put_file(GH_PATH, payload)
+                gh_sha["data"] = (res.get("content") or {}).get("sha")
+                gh_put_file(GH_META_PATH, meta)
             status.update(last_ok=time.strftime("%Y-%m-%d %H:%M:%S"), last_error=None)
             print(f"GitHub push OK: {GH_REPO}@{GH_BRANCH}:{GH_PATH} (rev {data['rev']})")
         except Exception as e:
@@ -278,6 +288,42 @@ def persist_worker():
         if not ok and GH_ON:
             time.sleep(30)
             push_event.set()  # повторим позже
+
+
+def do_pull(force=False):
+    """Сверяет data.json на GitHub с тем, что мы знаем. Если файл изменился снаружи
+    (ручная правка, другой экземпляр сервера) — подхватывает его. Возвращает текст-результат."""
+    with gh_lock:
+        data, sha = gh_get_file(GH_PATH)
+        if data is None:
+            return f"файл {GH_PATH} не найден в ветке {GH_BRANCH}"
+        if not force and sha == gh_sha["data"]:
+            return "без изменений"
+        if not isinstance(data, dict) or not valid_list(data.get("pairs", [])) or not valid_list(data.get("signups", [])):
+            return "файл на GitHub имеет неверный формат — пропущен"
+        with lock:
+            old = load()
+            data.setdefault("pairs", [])
+            data.setdefault("signups", [])
+            # rev всегда растёт, чтобы открытые страницы поняли, что данные обновились
+            data["rev"] = max(old["rev"], int(data.get("rev") or 0)) + 1
+            store(data)
+        gh_sha["data"] = sha
+        return f"загружено с GitHub: пар {len(data['pairs'])}, записей {len(data['signups'])}"
+
+
+def pull_worker():
+    while True:
+        time.sleep(60)
+        if not GH_ON or push_event.is_set():   # есть неотправленные правки — не перетираем
+            continue
+        try:
+            res = do_pull()
+            status["last_check"] = time.strftime("%Y-%m-%d %H:%M:%S") + " — " + res
+            if res != "без изменений":
+                print("GitHub pull:", res)
+        except Exception as e:
+            status["last_check"] = time.strftime("%Y-%m-%d %H:%M:%S") + " — ОШИБКА " + err_text(e)
 
 
 # ======================================================================
@@ -470,6 +516,42 @@ def daily_summary_worker():
 _started = False
 
 
+restored = not GH_ON  # True, когда состояние с GitHub успешно прочитано (или GitHub не используется)
+
+
+def gh_restore():
+    """Читает данные и подписчиков из GitHub в локальные файлы. Пока это не удалось,
+    выгрузка на GitHub запрещена — иначе пустое состояние затёрло бы сохранённые данные."""
+    global restored
+    if not GH_ON:
+        return True
+    try:
+        data, sha0 = gh_get_file(GH_PATH)
+        gh_sha["data"] = sha0
+        if data is not None:
+            data.setdefault("rev", 0)
+            data.setdefault("pairs", [])
+            data.setdefault("signups", [])
+            with lock:
+                store(data)
+            status["last_pull"] = f"ok: пар {len(data['pairs'])}, записей {len(data['signups'])}"
+        else:
+            status["last_pull"] = f"файл {GH_PATH} не найден в ветке {GH_BRANCH} (404) — старт с пустыми данными"
+        meta, _ = gh_get_file(GH_META_PATH)
+        if isinstance(meta, dict):
+            meta.setdefault("subs", [])
+            meta.setdefault("last_summary", "")
+            with lock:
+                atomic_write(META_FILE, meta)
+        restored = True
+    except Exception as e:
+        status["last_pull"] = "ОШИБКА: " + err_text(e)
+        status["last_error"] = "restore: " + err_text(e)
+        restored = False
+    print("GitHub pull:", status["last_pull"])
+    return restored
+
+
 def startup():
     """ВАЖНО: раньше эта функция нигде не вызывалась, поэтому данные из GitHub
     никогда не подтягивались, а бот и сводки не запускались."""
@@ -480,29 +562,8 @@ def startup():
     print("=== ЗАПУСК ПРИЛОЖЕНИЯ ===")
     print(f"GH_ON={GH_ON}, repo={GH_REPO!r}, branch={GH_BRANCH!r}, path={GH_PATH!r}, TG={'on' if TG_TOKEN else 'off'}")
     init_google()
-    if GH_ON:
-        try:
-            data, _ = gh_get_file(GH_PATH)
-            if data is not None:
-                data.setdefault("rev", 0)
-                data.setdefault("pairs", [])
-                data.setdefault("signups", [])
-                with lock:
-                    store(data)
-                status["last_pull"] = f"ok: пар {len(data['pairs'])}, записей {len(data['signups'])}"
-            else:
-                status["last_pull"] = f"файл {GH_PATH} не найден в ветке {GH_BRANCH} (404) — старт с пустыми данными"
-            meta, _ = gh_get_file(GH_META_PATH)
-            if isinstance(meta, dict):
-                meta.setdefault("subs", [])
-                meta.setdefault("last_summary", "")
-                with lock:
-                    atomic_write(META_FILE, meta)
-        except Exception as e:
-            status["last_pull"] = "ОШИБКА: " + err_text(e)
-            status["last_error"] = "restore: " + err_text(e)
-        print("GitHub pull:", status["last_pull"])
-    for target in (persist_worker, telegram_polling_worker, daily_summary_worker):
+    gh_restore()
+    for target in (persist_worker, pull_worker, telegram_polling_worker, daily_summary_worker):
         threading.Thread(target=target, daemon=True).start()
 
 
@@ -584,6 +645,18 @@ def force_backup():
         return jsonify(error="forbidden"), 403
     ok, err = do_push()
     return jsonify(ok=ok, error=err, repo=GH_REPO, branch=GH_BRANCH, path=GH_PATH, token_set=bool(GH_TOKEN))
+
+
+@app.get("/api/force-pull")
+def force_pull():
+    if not hmac.compare_digest(request.args.get("pw", "").encode(), ADMIN_PASSWORD.encode()):
+        return jsonify(error="forbidden"), 403
+    if not GH_ON:
+        return jsonify(ok=False, error="GitHub выключен"), 200
+    try:
+        return jsonify(ok=True, result=do_pull(force=True))
+    except Exception as e:
+        return jsonify(ok=False, error=err_text(e))
 
 
 @app.get("/api/backup-status")
@@ -909,6 +982,7 @@ function vAdmin(){
       :bkStatus.last_error?'<div class="mu" style="color:#f87171">Авто-бэкап на GitHub: ошибка — '+esc(bkStatus.last_error)+'</div>'
       :'<div class="mu" style="color:#34d399">Авто-бэкап на GitHub: включён'+(bkStatus.last_ok?', последний '+esc(bkStatus.last_ok):'')+'</div>';
     if(bkStatus.last_pull)st+='<div class="mu">При старте сервера: '+esc(bkStatus.last_pull)+'</div>';
+    if(bkStatus.last_check)st+='<div class="mu">Сверка с GitHub: '+esc(bkStatus.last_check)+'</div>';
   }
   return h+body+`<div class="card"><h3>Резервная копия</h3>
   <div class="mu" style="margin-bottom:6px">Сейчас: пар — ${db.pairs.length}, записей — ${db.signups.length}.</div>${st}
@@ -917,6 +991,7 @@ function vAdmin(){
     <label class="tab" style="cursor:pointer">⬆ Загрузить из файла<input type="file" accept=".json,application/json" style="display:none" onchange="loadBackup(this)"></label>
     <button class="g" onclick="restoreLocal()">↩ Из копии в браузере</button>
     <button class="g" onclick="forceBackup()">☁ Отправить на GitHub сейчас</button>
+    <button class="g" onclick="forcePull()">⬇ Загрузить с GitHub сейчас</button>
   </div></div>`;
 }
 function setPr(id,v){const t=taskById(pairById(ui.pair),id);if(!t)return;t.priority=v===''?null:+v;save();render()}
@@ -944,6 +1019,15 @@ function restoreLocal(){
   const v=localStorage.getItem(BK);
   if(!v)return alert('В этом браузере нет сохранённой копии');
   applyBackup(JSON.parse(v));
+}
+async function forcePull(){
+  if(!confirm('Заменить данные на сервере файлом с GitHub?'))return;
+  try{
+    const j=await (await fetch('/api/force-pull?pw='+encodeURIComponent(ui.pw))).json();
+    alert(j.ok?j.result:'ОШИБКА: '+j.error);
+    const s=await (await fetch('/api/state',{cache:'no-store'})).json();
+    db={pairs:s.pairs,signups:s.signups};rev=s.rev;synced=sj(db);render();loadStatus();
+  }catch(e){alert('Нет связи с сервером')}
 }
 async function forceBackup(){
   try{
