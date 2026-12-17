@@ -48,6 +48,7 @@ status = {
     "last_ok": None,
     "last_error": None,
     "last_pull": None,   # что произошло при старте: восстановились ли данные из GitHub
+    "last_auto_ok": None, # последняя АВТОМАТИЧЕСКАЯ выгрузка на GitHub (не по кнопке)
     "last_check": None,  # последняя периодическая сверка с GitHub
 }
 
@@ -242,6 +243,17 @@ def sync_to_google(data):
 push_event = threading.Event()
 gh_lock = threading.Lock()   # не даём push и pull пересекаться
 gh_sha = {"data": None}      # sha файла data.json, который мы видели/записали последним
+gh_seen = []                 # последние известные sha: GitHub может отдавать устаревшую версию — её нельзя считать «чужой правкой»
+quiet = {"until": 0.0}       # после подгрузки извне не шлём уведомления в Telegram
+pushed = {"rev": -1}         # rev, который последний раз успешно ушёл на GitHub
+
+
+def remember_sha(sha):
+    if sha:
+        gh_sha["data"] = sha
+        if sha not in gh_seen:
+            gh_seen.append(sha)
+            del gh_seen[:-50]
 
 
 def do_push():
@@ -260,8 +272,9 @@ def do_push():
         try:
             with gh_lock:
                 res = gh_put_file(GH_PATH, payload)
-                gh_sha["data"] = (res.get("content") or {}).get("sha")
+                remember_sha((res.get("content") or {}).get("sha"))
                 gh_put_file(GH_META_PATH, meta)
+            pushed["rev"] = data["rev"]
             status.update(last_ok=time.strftime("%Y-%m-%d %H:%M:%S"), last_error=None)
             print(f"GitHub push OK: {GH_REPO}@{GH_BRANCH}:{GH_PATH} (rev {data['rev']})")
         except Exception as e:
@@ -277,11 +290,16 @@ def do_push():
 
 def persist_worker():
     while True:
-        push_event.wait()
-        time.sleep(PUSH_DELAY)   # ждём, пока серия правок закончится
-        push_event.clear()
+        triggered = push_event.wait(timeout=120)
+        if triggered:
+            time.sleep(PUSH_DELAY)   # ждём, пока серия правок закончится
+            push_event.clear()
+        elif load()["rev"] == pushed["rev"]:
+            continue                 # ничего нового
         try:
             ok, _ = do_push()
+            if ok and GH_ON:
+                status["last_auto_ok"] = time.strftime("%Y-%m-%d %H:%M:%S")
         except Exception as e:  # поток не должен умирать
             print("persist_worker:", repr(e))
             ok = False
@@ -297,7 +315,7 @@ def do_pull(force=False):
         data, sha = gh_get_file(GH_PATH)
         if data is None:
             return f"файл {GH_PATH} не найден в ветке {GH_BRANCH}"
-        if not force and sha == gh_sha["data"]:
+        if not force and (sha == gh_sha["data"] or sha in gh_seen):
             return "без изменений"
         if not isinstance(data, dict) or not valid_list(data.get("pairs", [])) or not valid_list(data.get("signups", [])):
             return "файл на GitHub имеет неверный формат — пропущен"
@@ -308,7 +326,8 @@ def do_pull(force=False):
             # rev всегда растёт, чтобы открытые страницы поняли, что данные обновились
             data["rev"] = max(old["rev"], int(data.get("rev") or 0)) + 1
             store(data)
-        gh_sha["data"] = sha
+        remember_sha(sha)
+        quiet["until"] = time.time() + 90
         return f"загружено с GitHub: пар {len(data['pairs'])}, записей {len(data['signups'])}"
 
 
@@ -527,7 +546,7 @@ def gh_restore():
         return True
     try:
         data, sha0 = gh_get_file(GH_PATH)
-        gh_sha["data"] = sha0
+        remember_sha(sha0)
         if data is not None:
             data.setdefault("rev", 0)
             data.setdefault("pairs", [])
@@ -602,8 +621,13 @@ def put_state():
     old_by_id = {s["id"]: s for s in old["signups"]}
     new_by_id = {s["id"]: s for s in new["signups"]}
     pairs_by_id = {p["id"]: p for p in new["pairs"]}
+    now_ms = time.time() * 1000
+    muted = time.time() < quiet["until"]
     for sid, s in new_by_id.items():
-        if sid in old_by_id:
+        if sid in old_by_id or muted:
+            continue
+        # уведомляем только о ДЕЙСТВИТЕЛЬНО свежих записях (защита от повторной рассылки старых)
+        if abs(now_ms - float(s.get("time") or 0)) > 15 * 60 * 1000:
             continue
         pair = pairs_by_id.get(s.get("pairId"))
         task = next((t for t in pair.get("tasks", []) if t["id"] == s.get("taskId")), None) if pair else None
@@ -617,7 +641,7 @@ def put_state():
         )
     for sid, s in old_by_id.items():
         # «отмена» — только если пара осталась (а не удалилась автоматически) и человек не сдал
-        if sid not in new_by_id and s.get("pairId") in pairs_by_id and not s.get("done"):
+        if not muted and sid not in new_by_id and s.get("pairId") in pairs_by_id and not s.get("done"):
             notify(f"🗑 <b>Запись отменена:</b> {html.escape(str(s.get('name', '')))}")
 
     return jsonify(ok=True, rev=new["rev"])
@@ -980,7 +1004,7 @@ function vAdmin(){
   if(bkStatus){
     st=!bkStatus.enabled?'<div class="mu">Авто-бэкап на GitHub: выключен (не заданы GITHUB_TOKEN / GITHUB_REPO)</div>'
       :bkStatus.last_error?'<div class="mu" style="color:#f87171">Авто-бэкап на GitHub: ошибка — '+esc(bkStatus.last_error)+'</div>'
-      :'<div class="mu" style="color:#34d399">Авто-бэкап на GitHub: включён'+(bkStatus.last_ok?', последний '+esc(bkStatus.last_ok):'')+'</div>';
+      :'<div class="mu" style="color:#34d399">Авто-бэкап на GitHub: включён'+(bkStatus.last_ok?', последний '+esc(bkStatus.last_ok):'')+'</div>'+(bkStatus.last_auto_ok?'<div class="mu">Последняя автоматическая выгрузка: '+esc(bkStatus.last_auto_ok)+'</div>':'<div class="mu" style="color:#fbbf24">Автоматических выгрузок с момента запуска ещё не было</div>');
     if(bkStatus.last_pull)st+='<div class="mu">При старте сервера: '+esc(bkStatus.last_pull)+'</div>';
     if(bkStatus.last_check)st+='<div class="mu">Сверка с GitHub: '+esc(bkStatus.last_check)+'</div>';
   }
